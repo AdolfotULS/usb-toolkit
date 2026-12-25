@@ -71,22 +71,22 @@ impl SelectionFile {
         Self(path)
     }
 
-    /// The flag tells whether a damaged file was set aside.
-    pub fn load(&self) -> (Selection, bool) {
+    /// A damaged file is set aside, so saving again does not destroy it.
+    pub fn load(&self) -> Result<Selection> {
         let content = match fs::read(&self.0) {
             Ok(content) => content,
-            Err(error) => return (Selection::default(), error.kind() != io::ErrorKind::NotFound),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Selection::default());
+            }
+            Err(error) => return Err(Error::UnreadableSelection(error)),
         };
-        match serde_json::from_slice::<Selection>(&content) {
-            Ok(mut selection) => {
-                selection.custom.retain(|id, _| is_valid_package_id(id));
-                (selection, false)
-            }
-            Err(_) => {
-                let _ = fs::rename(&self.0, self.0.with_extension("damaged.json"));
-                (Selection::default(), true)
-            }
-        }
+        let Ok(mut selection) = serde_json::from_slice::<Selection>(&content) else {
+            let copy = self.0.with_extension("damaged.json");
+            fs::rename(&self.0, copy).map_err(Error::UnreadableSelection)?;
+            return Err(Error::DamagedSelection);
+        };
+        selection.custom.retain(|id, _| is_valid_package_id(id));
+        Ok(selection)
     }
 
     pub fn save(&self, selection: &Selection) -> Result<()> {
@@ -118,13 +118,13 @@ mod tests {
     fn remembers_marks_and_custom_programs() {
         let folder = tempfile::tempdir().unwrap();
         let file = SelectionFile::new(folder.path().join("data/selection.json"));
-        assert_eq!(file.load(), (Selection::default(), false));
+        assert_eq!(file.load().unwrap(), Selection::default());
         let mut selection = Selection::default();
         selection.set_selected("7zip.7zip", false);
         selection.add("Some.App", "Some app");
         selection.add("7zip.7zip", "duplicate");
         file.save(&selection).unwrap();
-        let (loaded, _) = file.load();
+        let loaded = file.load().unwrap();
         assert_eq!(loaded, selection);
         assert!(!loaded.is_selected("7zip.7zip"));
         assert!(loaded.is_selected("Some.App"));
@@ -136,7 +136,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("selection.json");
         fs::write(&path, "broken").unwrap();
-        assert_eq!(SelectionFile::new(path).load(), (Selection::default(), true));
+        assert!(matches!(SelectionFile::new(path).load(), Err(Error::DamagedSelection)));
         assert_eq!(fs::read(folder.path().join("selection.damaged.json")).unwrap(), b"broken");
     }
 }

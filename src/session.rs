@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
         Arc,
@@ -88,7 +89,7 @@ pub struct Session {
     index: Arc<IndexStore>,
     sources: Arc<Sources>,
     selection: Selection,
-    selections_to_save: Sender<Selection>,
+    selections_to_save: Option<Sender<Selection>>,
     sender: Sender<Event>,
     receiver: Receiver<Event>,
     repaint: Repaint,
@@ -101,9 +102,11 @@ pub struct Session {
     errors: HashMap<String, String>,
     index_error: Option<String>,
     usb_error: Option<Error>,
+    drives_error: Option<String>,
     notice: Option<String>,
     is_refreshing: bool,
     is_busy: bool,
+    is_auto_select_paused: bool,
 }
 
 impl Session {
@@ -112,11 +115,16 @@ impl Session {
         let cache = Cache::new(data_folder.join("cache"));
         let engine = Engine::new(sources.http.clone(), sources.manifests_url.clone(), cache);
         let selection_file = SelectionFile::new(data_folder.join("selection.json"));
-        let (selection, was_damaged) = selection_file.load();
-        let selections_to_save = save_in_background(
-            selection_file,
-            Events { sender: sender.clone(), repaint: repaint.clone() },
-        );
+        let events = Events { sender: sender.clone(), repaint: repaint.clone() };
+        let (selection, selections_to_save, notice) = match selection_file.load() {
+            Ok(selection) => (selection, Some(save_in_background(selection_file, events)), None),
+            Err(Error::DamagedSelection) => {
+                let sender = save_in_background(selection_file, events);
+                (Selection::default(), Some(sender), Some(Error::DamagedSelection.to_string()))
+            }
+            // Saving now would replace a file that may still be fine.
+            Err(error) => (Selection::default(), None, Some(error.to_string())),
+        };
         let mut session = Self {
             engine: Arc::new(engine),
             index: Arc::new(IndexStore::new(data_folder.join("index"))),
@@ -135,11 +143,11 @@ impl Session {
             errors: HashMap::new(),
             index_error: None,
             usb_error: None,
-            notice: was_damaged.then(|| {
-                "No se pudo leer la selección guardada, así que se usa la inicial. Revisa los programas marcados.".into()
-            }),
+            drives_error: None,
+            notice,
             is_refreshing: false,
             is_busy: false,
+            is_auto_select_paused: false,
         };
         session.watch_drives();
         session.refresh_index();
@@ -182,8 +190,8 @@ impl Session {
         self.usb_error.as_ref()
     }
 
-    pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+    pub fn notices(&self) -> impl Iterator<Item = &str> {
+        [&self.drives_error, &self.notice].into_iter().flatten().map(String::as_str)
     }
 
     pub fn search(&self, query: &str) -> Vec<&Package> {
@@ -198,9 +206,14 @@ impl Session {
         if self.is_busy {
             return;
         }
-        self.drive = Some(drive);
-        self.errors.clear();
         self.notice = None;
+        self.use_drive(drive);
+    }
+
+    fn use_drive(&mut self, drive: Drive) {
+        self.drive = Some(drive);
+        self.is_auto_select_paused = false;
+        self.errors.clear();
         self.inspect();
     }
 
@@ -221,7 +234,9 @@ impl Session {
 
     fn save_selection(&self) {
         // The thread that saves it ends together with the session.
-        let _ = self.selections_to_save.send(self.selection.clone());
+        if let Some(sender) = &self.selections_to_save {
+            let _ = sender.send(self.selection.clone());
+        }
     }
 
     pub fn rows(&self, group: Group) -> Vec<Row> {
@@ -291,6 +306,9 @@ impl Session {
     }
 
     fn programs_with(&self, condition: fn(&Row) -> bool) -> Vec<(String, Group)> {
+        if self.catalog.is_none() {
+            return Vec::new();
+        }
         let rows = |group| self.rows(group).into_iter().map(move |row| (row, group));
         Group::ALL
             .into_iter()
@@ -434,10 +452,11 @@ impl Session {
         match event {
             Event::Drives(Ok(drives)) => {
                 self.drives = drives;
+                self.drives_error = None;
                 self.follow_drive();
             }
             Event::Drives(Err(error)) => {
-                self.notice = Some(format!(
+                self.drives_error = Some(format!(
                     "Windows no permitió consultar las unidades: {error}. Reconecta el USB o reinicia la aplicación."
                 ));
             }
@@ -448,7 +467,10 @@ impl Session {
             Event::Catalog(Err(error)) => self.index_error = Some(error.to_string()),
             Event::CatalogRefreshed => self.is_refreshing = false,
             Event::Inspected(Ok(found)) => self.found = Some(found),
-            Event::Inspected(Err(Error::Cancelled)) => self.drive = None,
+            Event::Inspected(Err(Error::Cancelled)) => {
+                self.drive = None;
+                self.is_auto_select_paused = true;
+            }
             Event::Inspected(Err(error)) => self.usb_error = Some(error),
             Event::Progress(id, progress) => {
                 self.activities.insert(id, Activity::Running(progress));
@@ -487,21 +509,32 @@ impl Session {
         if let Some(selected) = &self.drive {
             match self.drives.iter().find(|drive| drive.is_same_volume(selected)) {
                 Some(current) => self.drive = Some(current.clone()),
-                None => {
-                    self.notice = Some(format!("Se retiró el USB {}.", selected.name()));
-                    self.drive = None;
-                    self.found = None;
-                    self.usb_error = None;
-                    self.errors.clear();
-                    self.cancel = Arc::default();
-                }
+                None => self.forget_removed_drive(),
             }
-        // After cancelling the reading of a drive, the user picks one again.
+        } else if self.drives.is_empty() {
+            self.is_auto_select_paused = false;
         } else if let [only] = self.drives.as_slice()
-            && !self.cancel.load(Ordering::Relaxed)
+            && !self.is_auto_select_paused
         {
-            self.select_drive(only.clone());
+            self.use_drive(only.clone());
         }
+    }
+
+    fn forget_removed_drive(&mut self) {
+        let Some(drive) = self.drive.take() else { return };
+        let removed = Error::UsbRemoved.to_string();
+        let was_interrupted = self.errors.values().any(|error| *error == removed);
+        self.notice = Some(if was_interrupted {
+            format!(
+                "Se retiró el USB {} antes de terminar. Vuelve a conectarlo y repite la operación.",
+                drive.name()
+            )
+        } else {
+            format!("Se retiró el USB {}.", drive.name())
+        });
+        self.found = None;
+        self.usb_error = None;
+        self.errors.clear();
     }
 }
 
@@ -571,7 +604,9 @@ impl Job {
     ) {
         let result = files::check_cancelled(&self.cancel).and_then(|()| {
             let mut report = |progress| self.send(Event::Progress(id.clone(), progress));
-            work(&self.target, &mut report, &self.cancel)
+            // A defect that affects one program must not stop the others.
+            catch_unwind(AssertUnwindSafe(|| work(&self.target, &mut report, &self.cancel)))
+                .unwrap_or(Err(Error::Internal))
         });
         self.send(Event::Finished(id, result));
     }

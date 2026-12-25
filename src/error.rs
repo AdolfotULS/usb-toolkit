@@ -87,14 +87,20 @@ pub enum Error {
     PreviousNotCached(String),
     #[error("Se retiró el USB antes de terminar. Vuelve a conectarlo y repite la operación.")]
     UsbRemoved,
-    #[error(
-        "{0} no figura en el índice de programas. Actualiza el índice o quítalo de la selección."
-    )]
+    #[error("{0} no figura en el índice de programas. Actualiza el índice o desmárcalo.")]
     NotInIndex(String),
     #[error(
         "Ocurrió un error interno en la aplicación. Reintenta; si se repite, reinicia la aplicación."
     )]
     Internal,
+    #[error(
+        "La selección guardada estaba dañada, así que se usa la inicial. Revisa los programas marcados."
+    )]
+    DamagedSelection,
+    #[error(
+        "No se pudo leer la selección guardada: {0}. Se usa la inicial y los cambios de esta sesión no se guardarán. Cierra la aplicación y vuelve a abrirla."
+    )]
+    UnreadableSelection(#[source] io::Error),
     #[error("Operación cancelada.")]
     Cancelled,
 }

@@ -154,7 +154,7 @@ fn age(checked_at: Option<SystemTime>) -> String {
 }
 
 fn show_actions(session: &mut Session, ui: &mut Ui) {
-    if let Some(notice) = session.notice() {
+    for notice in session.notices() {
         ui.label(notice);
     }
     ui.horizontal(|ui| {
@@ -276,7 +276,7 @@ fn show_row(session: &mut Session, row: &Row, ui: &mut Ui) {
         show_row_action(session, row, ui);
     });
     if let Some(notice) = row.notice {
-        ui.weak(notice);
+        ui.label(notice);
     }
     if let Some(error) = &row.error {
         show_error(error, ui);
@@ -307,20 +307,14 @@ fn versions(row: &Row) -> String {
 }
 
 fn show_status(row: &Row, ui: &mut Ui) {
-    let visuals = ui.visuals();
-    let green = if visuals.dark_mode {
-        Color32::from_rgb(110, 205, 130)
-    } else {
-        Color32::from_rgb(20, 110, 45)
-    };
-    let (warning, error) = (visuals.warn_fg_color, visuals.error_fg_color);
+    let Colors { good, warning, error } = Colors::of(ui);
     match (row.activity, row.status) {
         (Some(Activity::Waiting), _) => _ = ui.label("En espera"),
         (Some(Activity::Running(progress)), _) => show_progress(progress, ui),
         _ if row.error.is_some() => _ = ui.colored_label(error, "Error"),
         (_, None) => _ = ui.weak("—"),
         (_, Some(Status::NotInstalled)) => _ = ui.label("No instalado"),
-        (_, Some(Status::UpToDate)) => _ = ui.colored_label(green, "Al día"),
+        (_, Some(Status::UpToDate)) => _ = ui.colored_label(good, "Al día"),
         (_, Some(Status::Outdated)) => _ = ui.colored_label(warning, "Desactualizado"),
         (_, Some(Status::Modified)) => {
             ui.colored_label(error, "Modificado").on_hover_text(
@@ -375,5 +369,30 @@ fn show_row_action(session: &mut Session, row: &Row, ui: &mut Ui) {
 }
 
 fn show_error(message: &str, ui: &mut Ui) {
-    ui.label(RichText::new(message).color(ui.visuals().error_fg_color));
+    ui.label(RichText::new(message).color(Colors::of(ui).error));
+}
+
+/// The default warning and error colors of egui are hard to read on a light background.
+struct Colors {
+    good: Color32,
+    warning: Color32,
+    error: Color32,
+}
+
+impl Colors {
+    fn of(ui: &Ui) -> Self {
+        if ui.visuals().dark_mode {
+            Self {
+                good: Color32::from_rgb(110, 205, 130),
+                warning: Color32::from_rgb(255, 180, 80),
+                error: Color32::from_rgb(255, 125, 125),
+            }
+        } else {
+            Self {
+                good: Color32::from_rgb(20, 110, 45),
+                warning: Color32::from_rgb(145, 75, 0),
+                error: Color32::from_rgb(180, 20, 20),
+            }
+        }
+    }
 }

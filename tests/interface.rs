@@ -25,6 +25,8 @@ use usb_toolkit::{
 const CPU_Z: &str = "CPUID.CPU-Z";
 const WINRAR: &str = "RARLab.WinRAR";
 const EXTRA: &str = "Some.Extra";
+/// A drive with this serial makes the whole query fail.
+const BROKEN: u32 = 666;
 
 struct Bench {
     server: Server,
@@ -72,7 +74,12 @@ impl Bench {
             http: HttpClient::for_local_server(),
             index_url: self.server.url("index"),
             manifests_url: self.server.url("manifests/"),
-            drives: Arc::new(move || Ok(drives.lock().unwrap().clone())),
+            drives: Arc::new(move || match drives.lock().unwrap().clone() {
+                drives if drives.iter().any(|drive| drive.serial == BROKEN) => {
+                    Err(std::io::Error::other("sin respuesta"))
+                }
+                drives => Ok(drives),
+            }),
             drive_poll: Duration::from_millis(20),
         };
         Session::start(self.pc.path(), sources, Arc::new(|| {}))
@@ -215,13 +222,62 @@ fn follows_the_drive_that_is_connected() {
     let mut session = bench.open_ready();
     let original = std::mem::take(&mut *bench.drives.lock().unwrap());
     wait(&mut session, |session| session.drive().is_none());
-    assert!(session.notice().unwrap().contains("Se retiró"));
+    assert!(session.notices().any(|notice| notice.contains("Se retiró")));
     assert!(session.programs_to_apply().is_empty());
 
     let other = tempfile::tempdir().unwrap();
     *bench.drives.lock().unwrap() = [original, vec![drive(other.path(), 2)]].concat();
     wait(&mut session, |session| session.drives().len() == 2);
     assert!(session.drive().is_none(), "with several drives the user chooses");
+}
+
+#[test]
+fn explains_a_usb_removed_during_a_job_even_if_another_takes_its_place() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    let other = tempfile::tempdir().unwrap();
+    session.apply();
+    *bench.drives.lock().unwrap() = vec![drive(other.path(), 2)];
+    wait(&mut session, |session| {
+        !session.is_busy() && session.drive().is_some_and(|drive| drive.serial == 2)
+    });
+    assert!(session.notices().any(|notice| notice.contains("antes de terminar")));
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0, "nothing reaches the other USB");
+}
+
+#[test]
+fn a_failed_drive_query_is_reported_only_while_it_lasts() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    let original = bench.drives.lock().unwrap().clone();
+    *bench.drives.lock().unwrap() = vec![drive(bench.usb.path(), BROKEN)];
+    wait(&mut session, |session| session.notices().any(|notice| notice.contains("sin respuesta")));
+    *bench.drives.lock().unwrap() = original;
+    wait(&mut session, |session| session.notices().next().is_none());
+}
+
+#[test]
+fn nothing_can_be_applied_without_an_index() {
+    let bench = Bench::new();
+    bench.server.set("index", Reply::Status(503));
+    let session = bench.open_ready();
+    assert!(session.catalog().is_none() && session.programs_to_apply().is_empty());
+}
+
+#[test]
+fn an_unreadable_selection_is_never_overwritten() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bench = Bench::new();
+    let path = bench.pc.path().join("selection.json");
+    fs::write(&path, r#"{"custom":{"Some.Extra":{"name":"Extra","selected":true}}}"#).unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let mut session = bench.open_ready();
+    drop(lock);
+    assert!(session.notices().any(|notice| notice.contains("no se guardarán")));
+    session.set_selected(CPU_Z, false);
+    drop(session);
+    let session = bench.open_ready();
+    assert!(session.is_listed(EXTRA));
 }
 
 #[test]
