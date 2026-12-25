@@ -11,3 +11,15 @@ publish = false
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[dependencies]
+percent-encoding = "2.3.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = "3.2.0"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+thiserror = "2.0.24"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+url = "2.5.9"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
