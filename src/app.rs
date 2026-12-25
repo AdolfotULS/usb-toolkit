@@ -1,0 +1,379 @@
+use std::time::SystemTime;
+
+use eframe::egui::{
+    self, Align, Button, Color32, ComboBox, Frame, Layout, ProgressBar, RichText, ScrollArea,
+    TextEdit, Ui, vec2,
+};
+
+use crate::{
+    drives::Drive,
+    engine::{Phase, Progress, Status},
+    error::{Error, size_text},
+    session::{Activity, Row, Session},
+    starter::Group,
+};
+
+const VERSION_WIDTH: f32 = 190.0;
+const STATUS_WIDTH: f32 = 230.0;
+const ACTION_WIDTH: f32 = 150.0;
+const SEARCH_HEIGHT: f32 = 200.0;
+
+pub enum App {
+    Ready { session: Box<Session>, query: String },
+    Blocked(String),
+}
+
+impl App {
+    pub fn new(session: Session) -> Self {
+        Self::Ready { session: Box::new(session), query: String::new() }
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Self::Ready { session, .. } = self {
+            session.process_events();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        match self {
+            Self::Ready { session, query } => show(session, query, ui),
+            Self::Blocked(message) => {
+                egui::CentralPanel::default().show(ui, |ui| ui.label(message.as_str()));
+            }
+        }
+    }
+}
+
+fn show(session: &mut Session, query: &mut String, ui: &mut Ui) {
+    egui::Panel::top("source").show(ui, |ui| {
+        ui.add_space(6.0);
+        show_drive(session, ui);
+        show_index(session, ui);
+        ui.add_space(6.0);
+    });
+    egui::Panel::bottom("actions").show(ui, |ui| {
+        ui.add_space(6.0);
+        show_actions(session, ui);
+        ui.add_space(6.0);
+    });
+    egui::CentralPanel::default().show(ui, |ui| {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            show_search(session, query, ui);
+            for group in Group::ALL {
+                show_group(session, group, ui);
+            }
+        });
+    });
+}
+
+fn show_drive(session: &mut Session, ui: &mut Ui) {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        let label = ui.label("USB");
+        let text = match session.drive() {
+            Some(drive) => describe(drive),
+            None if session.drives().is_empty() => "Conecta un USB".into(),
+            None => "Elige un USB".into(),
+        };
+        ui.add_enabled_ui(!session.is_busy() && !session.drives().is_empty(), |ui| {
+            ComboBox::from_id_salt("drive")
+                .selected_text(text)
+                .width(ui.available_width() - ACTION_WIDTH)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for drive in session.drives() {
+                        let is_current =
+                            session.drive().is_some_and(|current| current.is_same_volume(drive));
+                        if ui.selectable_label(is_current, describe(drive)).clicked() {
+                            chosen = Some(drive.clone());
+                        }
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
+        let can_inspect = session.drive().is_some() && !session.is_busy();
+        if ui.add_enabled(can_inspect, Button::new("Revisar de nuevo")).clicked() {
+            session.inspect();
+        }
+    });
+    if let Some(drive) = chosen {
+        session.select_drive(drive);
+    }
+    let error = session
+        .usb_error()
+        .map(|error| (error.to_string(), matches!(error, Error::DamagedState(_))));
+    if let Some((message, is_damaged)) = error {
+        show_error(&message, ui);
+        if is_damaged && ui.button("Reconstruir registro").clicked() {
+            session.rebuild_state();
+        }
+    }
+}
+
+fn describe(drive: &Drive) -> String {
+    let (free, total) = (size_text(drive.free), size_text(drive.total));
+    format!("{} · {} · {free} libres de {total}", drive.name(), drive.file_system)
+}
+
+fn show_index(session: &mut Session, ui: &mut Ui) {
+    ui.horizontal_wrapped(|ui| {
+        let checked_at = session.catalog().map(|catalog| catalog.checked_at);
+        ui.label(match checked_at {
+            Some(checked_at) => format!("Índice de programas revisado {}.", age(checked_at)),
+            None if session.is_refreshing() => "Descargando el índice de programas…".into(),
+            None => "Sin índice de programas.".into(),
+        });
+        if ui.add_enabled(!session.is_refreshing(), Button::new("Actualizar índice")).clicked() {
+            session.refresh_index();
+        }
+        if session.is_refreshing() {
+            ui.spinner();
+        }
+    });
+    if let Some(error) = session.index_error() {
+        let suffix = if session.catalog().is_some() { " Se usa el último guardado." } else { "" };
+        show_error(&format!("No se actualizó el índice. {error}{suffix}"), ui);
+    }
+}
+
+fn age(checked_at: Option<SystemTime>) -> String {
+    let Some(elapsed) = checked_at.and_then(|time| time.elapsed().ok()) else {
+        return "en una fecha desconocida".into();
+    };
+    let minutes = elapsed.as_secs() / 60;
+    match (minutes, minutes / 60, minutes / 60 / 24) {
+        (0, ..) => "hace un momento".into(),
+        (_, 0, _) => format!("hace {minutes} min"),
+        (_, hours, 0) => format!("hace {hours} h"),
+        (.., 1) => "hace 1 día".into(),
+        (.., days) => format!("hace {days} días"),
+    }
+}
+
+fn show_actions(session: &mut Session, ui: &mut Ui) {
+    if let Some(notice) = session.notice() {
+        ui.label(notice);
+    }
+    ui.horizontal(|ui| {
+        let (missing, outdated) =
+            (session.programs_to_apply().len(), session.programs_to_update().len());
+        let is_ready = !session.is_busy();
+        let apply = Button::new(format!("Aplicar selección ({missing})"));
+        if ui
+            .add_enabled(is_ready && missing > 0, apply)
+            .on_hover_text("Copia los programas marcados que faltan y repara los modificados")
+            .clicked()
+        {
+            session.apply();
+        }
+        let update = Button::new(format!("Actualizar todo ({outdated})"));
+        if ui
+            .add_enabled(is_ready && outdated > 0, update)
+            .on_hover_text("Actualiza todos los programas desactualizados del USB")
+            .clicked()
+        {
+            session.update_all();
+        }
+        if session.is_busy() {
+            ui.spinner();
+            if session.is_cancelling() {
+                ui.label("Cancelando…");
+            } else {
+                if session.is_inspecting() {
+                    ui.label("Revisando los archivos del USB…");
+                }
+                if ui.button("Cancelar").clicked() {
+                    session.cancel();
+                }
+            }
+        }
+    });
+}
+
+fn show_search(session: &mut Session, query: &mut String, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        let label = ui.label("Agregar programa");
+        let hint = "Busca por nombre o ID en todo el índice";
+        ui.add(TextEdit::singleline(query).hint_text(hint).desired_width(f32::INFINITY))
+            .labelled_by(label.id);
+    });
+    if query.trim().is_empty() {
+        return;
+    }
+    let mut added = None;
+    Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let results = session.search(query);
+        if results.is_empty() {
+            ui.label(if session.catalog().is_some() {
+                "Ningún programa coincide. Prueba con otra palabra."
+            } else {
+                "Todavía no hay un índice donde buscar. Conéctate a internet y actualízalo."
+            });
+        }
+        ScrollArea::vertical().max_height(SEARCH_HEIGHT).id_salt("results").show(ui, |ui| {
+            for package in results {
+                ui.horizontal(|ui| {
+                    if session.is_listed(&package.id) {
+                        ui.add_enabled(false, Button::new("Agregado"));
+                    } else {
+                        let button = ui.button("Agregar");
+                        let name = format!("Agregar {}", package.name);
+                        if button.accessible_name(name).clicked() {
+                            added = Some((package.id.clone(), package.name.clone()));
+                        }
+                    }
+                    ui.label(&package.name);
+                    ui.weak(format!("{} · {}", package.id, package.version));
+                });
+            }
+        });
+    });
+    if let Some((id, name)) = added {
+        session.add_program(&id, &name);
+    }
+}
+
+fn show_group(session: &mut Session, group: Group, ui: &mut Ui) {
+    let rows = session.rows(group);
+    if rows.is_empty() {
+        return;
+    }
+    ui.add_space(10.0);
+    ui.heading(match group {
+        Group::Diagnostics => "Diagnóstico",
+        Group::Drivers => "Drivers",
+        Group::Essentials => "Básicos",
+        Group::Custom => "Agregados",
+    });
+    for row in rows {
+        ui.separator();
+        show_row(session, &row, ui);
+    }
+}
+
+fn show_row(session: &mut Session, row: &Row, ui: &mut Ui) {
+    let height = ui.spacing().interact_size.y;
+    let fixed = VERSION_WIDTH + STATUS_WIDTH + ACTION_WIDTH + 3.0 * ui.spacing().item_spacing.x;
+    let name_width = (ui.available_width() - fixed).max(120.0);
+    let cell = Layout::left_to_right(Align::Center);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(vec2(name_width, height), cell, |ui| {
+            ui.set_min_width(name_width);
+            show_name(session, row, ui);
+        });
+        ui.allocate_ui_with_layout(vec2(VERSION_WIDTH, height), cell, |ui| {
+            ui.set_min_width(VERSION_WIDTH);
+            ui.add(egui::Label::new(versions(row)).truncate());
+        });
+        ui.allocate_ui_with_layout(vec2(STATUS_WIDTH, height), cell, |ui| {
+            ui.set_min_width(STATUS_WIDTH);
+            show_status(row, ui);
+        });
+        show_row_action(session, row, ui);
+    });
+    if let Some(notice) = row.notice {
+        ui.weak(notice);
+    }
+    if let Some(error) = &row.error {
+        show_error(error, ui);
+    }
+}
+
+fn show_name(session: &mut Session, row: &Row, ui: &mut Ui) {
+    if !row.is_listed {
+        ui.add(egui::Label::new(&row.name).truncate())
+            .on_hover_text("Está en el USB, pero no en la selección de este PC");
+        return;
+    }
+    let mut selected = row.selected;
+    let checkbox = egui::Checkbox::new(&mut selected, row.name.as_str());
+    if ui.add_enabled(!session.is_busy(), checkbox).on_hover_text(&row.id).changed() {
+        session.set_selected(&row.id, selected);
+    }
+}
+
+fn versions(row: &Row) -> String {
+    match (&row.installed, &row.latest) {
+        (Some(installed), Some(latest)) if installed != latest => {
+            format!("{installed} → {latest}")
+        }
+        (Some(version), _) | (None, Some(version)) => version.clone(),
+        (None, None) => "—".into(),
+    }
+}
+
+fn show_status(row: &Row, ui: &mut Ui) {
+    let visuals = ui.visuals();
+    let green = if visuals.dark_mode {
+        Color32::from_rgb(110, 205, 130)
+    } else {
+        Color32::from_rgb(20, 110, 45)
+    };
+    let (warning, error) = (visuals.warn_fg_color, visuals.error_fg_color);
+    match (row.activity, row.status) {
+        (Some(Activity::Waiting), _) => _ = ui.label("En espera"),
+        (Some(Activity::Running(progress)), _) => show_progress(progress, ui),
+        _ if row.error.is_some() => _ = ui.colored_label(error, "Error"),
+        (_, None) => _ = ui.weak("—"),
+        (_, Some(Status::NotInstalled)) => _ = ui.label("No instalado"),
+        (_, Some(Status::UpToDate)) => _ = ui.colored_label(green, "Al día"),
+        (_, Some(Status::Outdated)) => _ = ui.colored_label(warning, "Desactualizado"),
+        (_, Some(Status::Modified)) => {
+            ui.colored_label(error, "Modificado").on_hover_text(
+                "El archivo falta, no se puede leer o no es el que se copió. «Aplicar selección» lo reemplaza.",
+            );
+        }
+    }
+}
+
+fn show_progress(progress: Progress, ui: &mut Ui) {
+    let phase = match progress.phase {
+        Phase::ReadingManifest => "Consultando",
+        Phase::Downloading => "Descargando",
+        Phase::SavingPrevious => "Guardando anterior",
+        Phase::Copying => "Copiando",
+        Phase::Verifying => "Verificando",
+    };
+    match progress.total {
+        Some(total) if total > 0 => {
+            let fraction = progress.done as f32 / total as f32;
+            let text = format!("{phase} {:.0} %", fraction * 100.0);
+            ui.add(ProgressBar::new(fraction).text(text).desired_width(STATUS_WIDTH));
+        }
+        _ => {
+            ui.spinner();
+            ui.label(if progress.done > 0 {
+                format!("{phase} {}", size_text(progress.done))
+            } else {
+                format!("{phase}…")
+            });
+        }
+    }
+}
+
+fn show_row_action(session: &mut Session, row: &Row, ui: &mut Ui) {
+    let is_ready = !session.is_busy();
+    if let Some(previous) = &row.previous {
+        let button = Button::new(format!("Volver a {previous}")).truncate();
+        if ui
+            .add_enabled(is_ready, button)
+            .on_hover_text("Copia al USB la versión anterior guardada en este PC")
+            .clicked()
+        {
+            session.roll_back(&row.id);
+        }
+    } else if row.is_custom && row.installed.is_none() {
+        let button = ui.add_enabled(is_ready, Button::new("Quitar"));
+        if button.accessible_name(format!("Quitar {}", row.name)).clicked() {
+            session.remove_program(&row.id);
+        }
+    }
+}
+
+fn show_error(message: &str, ui: &mut Ui) {
+    ui.label(RichText::new(message).color(ui.visuals().error_fg_color));
+}

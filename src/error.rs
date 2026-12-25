@@ -81,12 +81,20 @@ pub enum Error {
         "No se pudo reemplazar Tools/{0} porque está en uso. Cierra el programa si se ejecuta desde el USB y reintenta."
     )]
     FileInUse(String),
-    #[error("Se retiró el USB antes de terminar. Vuelve a conectarlo y repite la operación.")]
-    UsbRemoved,
     #[error(
         "La versión anterior de {0} no está guardada en este PC. Usa el PC con el que se actualizó este USB o descárgala desde la página oficial."
     )]
     PreviousNotCached(String),
+    #[error("Se retiró el USB antes de terminar. Vuelve a conectarlo y repite la operación.")]
+    UsbRemoved,
+    #[error(
+        "{0} no figura en el índice de programas. Actualiza el índice o quítalo de la selección."
+    )]
+    NotInIndex(String),
+    #[error(
+        "Ocurrió un error interno en la aplicación. Reintenta; si se repite, reinicia la aplicación."
+    )]
+    Internal,
     #[error("Operación cancelada.")]
     Cancelled,
 }

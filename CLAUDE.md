@@ -1,13 +1,29 @@
 # usb-toolkit
 
-Windows desktop app (Rust + egui) that fills and updates maintenance USB drives. Single crate.
+Windows desktop app (Rust + egui) that fills and updates maintenance USB drives. Single crate; the logic is tested without windows.
+
+## Structure
+
+- `http`, `index`, `manifest`, `version`: read the winget index and choose an installer.
+- `drives`: finds USB volumes by bus. All Win32 calls live here.
+- `state`: `state.json`, validated paths and durable writes. `files`: copies and uncached hashes. `cache`: installers kept on the PC.
+- `engine`: installs, rolls back and recovers. `session`: background jobs and what the window shows. `app`: only draws.
+
+## Decisions
+
+- Replacing a program: partial copy, uncached check, `pending.json`, rename, `state.json`, delete the old file. `finish_interrupted` completes or discards it; a temporary failure never discards the partial copy, because it can be the only complete one.
+- A locked or unreadable file is an error, not a damaged file. See `files::usable_hash`.
+- The state is read again after each download: another USB can have taken the letter.
+- `inspect` can write (it recovers), so `Session` runs one USB job at a time.
+- «Aplicar selección» does not update outdated programs, so it does not undo a rollback.
+- The HTTP client identifies itself as `usb-toolkit`. Do not imitate other clients to avoid a vendor's block.
 
 ## Conventions
 
 - Code, identifiers, files, branches and commits in English. UI, README, issues and PRs in Spanish.
 - Every visible error says what happened and what the user can do.
 - Network and disk work never runs on the UI thread.
-- The winget index, the manifests and `state.json` are untrusted: validate names and paths, HTTPS only.
+- The index, the manifests and the JSON files on the USB are untrusted: validate names and paths, HTTPS only.
 - Never touch anything outside `<USB>\Tools\` nor files missing from `state.json`.
 - Tests use temporary folders and a local HTTP server, never a real USB drive.
 
@@ -20,4 +36,5 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
+cargo test --test network -- --ignored
 ```
