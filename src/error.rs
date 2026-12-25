@@ -48,6 +48,56 @@ pub enum Error {
         "La carpeta {0} del USB es un enlace a otra ubicación. Por seguridad no se escribirá en ella; reemplázala por una carpeta normal."
     )]
     LinkedFolder(String),
+    #[error(
+        "El archivo de {0} no coincide con el SHA256 publicado, así que no se instaló. El manifiesto puede estar atrasado respecto del fabricante; reintenta en unas horas."
+    )]
+    HashMismatch(String),
+    #[error(
+        "La copia en el USB no coincide con el original. Reintenta; si se repite, la unidad puede estar fallando."
+    )]
+    DamagedCopy,
+    #[error(
+        "No hay espacio suficiente en el USB: se necesitan {} y quedan {}. Libera espacio y reintenta.",
+        size_text(*needed),
+        size_text(*free)
+    )]
+    NoSpace { needed: u64, free: u64 },
+    #[error(
+        "No hay espacio suficiente en este PC para la descarga: se necesitan {} y quedan {}. Libera espacio y reintenta.",
+        size_text(*needed),
+        size_text(*free)
+    )]
+    NoLocalSpace { needed: u64, free: u64 },
+    #[error(
+        "El archivo pesa {} y {file_system} admite como máximo 4 GB por archivo. Usa un USB con exFAT o NTFS.",
+        size_text(*size)
+    )]
+    FileTooLarge { size: u64, file_system: String },
+    #[error(
+        "Tools/{0} ya existe en el USB y no lo creó esta aplicación, así que no se modificó. Muévelo o cámbiale el nombre y reintenta."
+    )]
+    ForeignFile(String),
+    #[error(
+        "No se pudo reemplazar Tools/{0} porque está en uso. Cierra el programa si se ejecuta desde el USB y reintenta."
+    )]
+    FileInUse(String),
+    #[error("Se retiró el USB antes de terminar. Vuelve a conectarlo y repite la operación.")]
+    UsbRemoved,
+    #[error(
+        "La versión anterior de {0} no está guardada en este PC. Usa el PC con el que se actualizó este USB o descárgala desde la página oficial."
+    )]
+    PreviousNotCached(String),
     #[error("Operación cancelada.")]
     Cancelled,
+}
+
+pub fn size_text(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let megabytes = bytes as f64 / MB;
+    let text = if megabytes >= 1024.0 {
+        format!("{:.1} GB", megabytes / 1024.0)
+    } else {
+        format!("{megabytes:.1} MB")
+    };
+    text.replace('.', ",")
 }
