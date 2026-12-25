@@ -105,16 +105,15 @@ fn architecture_rank(architecture: &str) -> Option<u8> {
     }
 }
 
-const FOREIGN_LANGUAGE: u8 = 4;
+const FOREIGN_LANGUAGE: u8 = 3;
 
 fn language_rank(locale: Option<&str>) -> u8 {
-    let Some(locale) = locale else { return 3 };
+    let Some(locale) = locale else { return 2 };
     let locale = locale.to_ascii_lowercase();
     match locale.split('-').next().unwrap_or_default() {
-        "es" if locale == "es" => 0,
-        "es" => 1,
-        "en" => 2,
-        "" | "neutral" => 3,
+        "en" if matches!(locale.as_str(), "en" | "en-us") => 0,
+        "en" => 1,
+        "" | "neutral" => 2,
         _ => FOREIGN_LANGUAGE,
     }
 }
@@ -174,14 +173,14 @@ mod tests {
     const EXE: &str = "InstallerType: exe";
 
     #[test]
-    fn prefers_x64_and_spanish() {
+    fn prefers_x64_and_english() {
         let name = chosen_name(
             EXE,
             &[
-                "{Architecture: x64, InstallerLocale: en}",
-                "{Architecture: x86, InstallerLocale: es}",
-                "{Architecture: x64, InstallerLocale: es-MX}",
                 "{Architecture: x64, InstallerLocale: es}",
+                "{Architecture: x86, InstallerLocale: en-US}",
+                "{Architecture: x64, InstallerLocale: en-GB}",
+                "{Architecture: x64, InstallerLocale: en-US}",
             ],
         );
         assert_eq!(name, "3.exe");
@@ -199,12 +198,12 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_english_or_neutral_before_other_languages() {
-        let chinese = "{Architecture: x64, InstallerLocale: zh-CN}";
+    fn avoids_other_languages_when_english_or_neutral_exists() {
+        let spanish = "{Architecture: x64, InstallerLocale: es}";
         let english = "{Architecture: x86, InstallerLocale: en-US}";
-        assert_eq!(chosen_name(EXE, &[chinese, english]), "1.exe");
-        assert_eq!(chosen_name(EXE, &[chinese, "Architecture: x64"]), "1.exe");
-        assert_eq!(chosen_name(EXE, &[chinese]), "0.exe");
+        assert_eq!(chosen_name(EXE, &[spanish, english]), "1.exe");
+        assert_eq!(chosen_name(EXE, &[spanish, "Architecture: x64"]), "1.exe");
+        assert_eq!(chosen_name(EXE, &[spanish]), "0.exe");
     }
 
     #[test]
