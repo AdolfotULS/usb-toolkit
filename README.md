@@ -39,7 +39,7 @@ La caché conserva hasta tres versiones por programa. Se puede borrar con la app
 
 - Algunos fabricantes bloquean las descargas automáticas. TechPowerUp (GPU-Z y NVCleanstall) responde con un error 404 a esta app; hay que descargarlos desde su página.
 - El índice y los manifiestos los mantiene la comunidad de winget y pueden atrasarse. Si el archivo del fabricante ya cambió, el SHA256 no coincide y no se instala.
-- Se elige el instalador de 64 bits en español; si no existe, en inglés o neutro. Firefox se instala en inglés: para otro idioma, busca su variante, por ejemplo `Mozilla.Firefox.es-CL`.
+- Se elige el instalador de 64 bits en inglés; si no existe, el neutro. Solo se usa otro idioma cuando el fabricante no ofrece ninguno de los dos. Un programa ya copiado en otro idioma cambia a inglés cuando sale su próxima versión.
 - FAT32 no admite archivos de más de 4 GB. Usa exFAT o NTFS si los necesitas.
 - Durante una actualización el USB necesita espacio para la versión nueva y la antigua a la vez.
 - La licencia de cada programa es responsabilidad de quien lo usa. HWiNFO exige una licencia Pro para uso comercial.
