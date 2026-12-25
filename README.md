@@ -76,3 +76,7 @@ cargo test --test network -- --ignored
 
 - **Etapa 2:** AMD Adrenalin, importación asistida de Intel RST, carpeta local y herramientas propias publicadas en Releases.
 - **Etapa 3:** autoactualización de la app y actualización opcional de Ventoy.
+
+## Licencia
+
+El código de usb-toolkit se publica bajo la [licencia MIT](LICENSE). Los programas que descarga conservan la licencia de su fabricante.

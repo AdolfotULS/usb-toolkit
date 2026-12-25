@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 description = "Llena y actualiza pendrives de mantenimiento con programas descargados desde el fabricante"
 repository = "https://github.com/AdolfotULS/usb-toolkit"
+license = "MIT"
 publish = false
 
 [profile.release]
