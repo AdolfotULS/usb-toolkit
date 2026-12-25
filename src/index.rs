@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read, Seek},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::SystemTime,
@@ -150,8 +150,18 @@ fn extract_index(package: File, target: &mut File) -> Result<()> {
     let invalid = |error: zip::result::ZipError| Error::InvalidIndex(error.to_string());
     let mut archive = zip::ZipArchive::new(package).map_err(invalid)?;
     let entry = archive.by_name(INDEX_ENTRY).map_err(invalid)?;
-    let copied = io::copy(&mut entry.take(MAX_INDEX_SIZE + 1), target)
-        .map_err(|error| Error::InvalidIndex(error.to_string()))?;
+    let mut entry = entry.take(MAX_INDEX_SIZE + 1);
+    let mut buffer = vec![0; 256 * 1024];
+    let mut copied = 0;
+    loop {
+        let count =
+            entry.read(&mut buffer).map_err(|error| Error::InvalidIndex(error.to_string()))?;
+        if count == 0 {
+            break;
+        }
+        copied += count as u64;
+        target.write_all(&buffer[..count]).map_err(Error::LocalIo)?;
+    }
     if copied > MAX_INDEX_SIZE {
         return Err(Error::InvalidIndex("es demasiado grande".into()));
     }
@@ -162,6 +172,13 @@ fn read_packages(database: &Path) -> rusqlite::Result<Vec<Package>> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(database, flags)?;
     connection.pragma_update(None, "trusted_schema", false)?;
+    // A view could run an endless query, so only a plain table is accepted.
+    connection.query_row(
+        "SELECT 1 FROM sqlite_schema WHERE name = 'packages' AND type = 'table'
+         AND sql NOT LIKE 'CREATE VIRTUAL%'",
+        [],
+        |_| Ok(()),
+    )?;
     let mut statement =
         connection.prepare("SELECT id, name, moniker, latest_version FROM packages")?;
     let rows = statement.query_map([], |row| {
@@ -206,6 +223,21 @@ mod tests {
         ]);
         assert_eq!(catalog.packages.len(), 1);
         assert_eq!(catalog.find("good.app").unwrap().version, "1.0");
+    }
+
+    #[test]
+    fn rejects_a_view_instead_of_a_table() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE VIEW packages AS WITH RECURSIVE endless(n) AS
+                 (SELECT 1 UNION ALL SELECT n + 1 FROM endless)
+                 SELECT 'a.b' id, 'x' name, NULL moniker, '1' latest_version FROM endless",
+            )
+            .unwrap();
+        assert!(matches!(Catalog::read(&path, None), Err(Error::InvalidIndex(_))));
     }
 
     #[test]

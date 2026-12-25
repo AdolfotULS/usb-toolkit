@@ -179,7 +179,8 @@ impl Download {
 }
 
 fn location(headers: &HeaderMap) -> Option<String> {
-    headers.get(header::LOCATION)?.to_str().ok().map(str::to_owned)
+    let value = headers.get(header::LOCATION)?;
+    std::str::from_utf8(value.as_bytes()).ok().map(str::to_owned)
 }
 
 fn host_of(url: &Url) -> String {

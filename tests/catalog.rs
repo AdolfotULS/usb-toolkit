@@ -60,8 +60,13 @@ fn follows_redirects_and_detects_loops() {
     let http = HttpClient::for_local_server();
     server.set("start", Reply::Redirect("/file".into()));
     server.set("file", Reply::File(b"content".to_vec()));
+    server.set("accent", Reply::Redirect("/instalación".into()));
+    server.set("instalaci%C3%B3n", Reply::File(b"accented".to_vec()));
+    server.set("insecure", Reply::Redirect("ftp://127.0.0.1/x".into()));
     server.set("loop", Reply::Redirect("/loop".into()));
     assert_eq!(http.get_text(&server.url("start"), 100).unwrap(), "content");
+    assert_eq!(http.get_text(&server.url("accent"), 100).unwrap(), "accented");
+    assert!(matches!(http.get_text(&server.url("insecure"), 100), Err(Error::InsecureUrl(_))));
     assert!(matches!(http.get_text(&server.url("loop"), 100), Err(Error::Network { .. })));
     assert!(matches!(http.get_text(&server.url("file"), 3), Err(Error::ResponseTooLarge { .. })));
     assert!(matches!(
