@@ -227,6 +227,28 @@ fn a_mirror_replaces_a_vendor_that_does_not_deliver() {
 }
 
 #[test]
+fn only_the_packaged_file_has_to_fit_in_the_usb() {
+    let mut bench = bench_with_mirror(Some("tools/{file}"));
+    let mut package = content(9);
+    package.extend(zip_with("tools/app.exe", &content(1)));
+    bench.publish_with_hash(ID, "1.0", "app.exe", sha256(&content(1)), Reply::Status(404));
+    bench.server.set("mirror/1.0/app.exe", Reply::File(package));
+    bench.target = bench.target.with_free_space(|_| Ok(SIZE as u64));
+    bench.install(ID, "1.0").unwrap();
+    bench.assert_complete("1.0", &content(1));
+}
+
+#[test]
+fn a_package_that_declares_a_huge_file_is_rejected() {
+    let bench = bench_with_mirror(Some("tools/{file}"));
+    let huge = zip_with("tools/app.exe", &vec![0; 257 * 1024 * 1024]);
+    bench.publish_with_hash(ID, "1.0", "app.exe", sha256(&content(1)), Reply::Status(404));
+    bench.server.set("mirror/1.0/app.exe", Reply::File(huge));
+    let error = bench.install(ID, "1.0").unwrap_err();
+    assert!(error.to_string().contains("declares a file"), "{error}");
+}
+
+#[test]
 fn the_vendor_is_preferred_over_the_mirror() {
     let bench = bench_with_mirror(None);
     bench.publish(ID, "1.0", "app.exe", content(1));

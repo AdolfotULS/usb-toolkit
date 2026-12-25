@@ -246,6 +246,7 @@ impl Engine {
         let mirror = self.mirrors.iter().find(|mirror| mirror.id == request.id);
         let mirror = mirror.and_then(|mirror| mirror.source(&installer, &request.version));
         let Some(mirror) = mirror else { return Err(error) };
+        files::check_cancelled(cancel)?;
         download(&mirror).map_err(|failure| {
             let is_invalid =
                 matches!(failure, Error::HashMismatch(_) | Error::InvalidPackage { .. });

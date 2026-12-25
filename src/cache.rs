@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     drives::free_space,
-    error::{Error, Result},
+    error::{Error, Result, size_text},
     files::{self, Progress},
     hash::Sha256,
     http::HttpClient,
@@ -19,6 +19,8 @@ use crate::{
 
 /// Besides the versions in use, one more stays for a second USB that is behind.
 const EXTRA_VERSIONS: usize = 1;
+/// Mirrors only serve small tools, and the size inside their packages is untrusted.
+const MAX_PACKAGED_FILE: u64 = 256 * 1024 * 1024;
 
 /// Installers saved on this PC as `<program>/<SHA256>`.
 pub struct Cache {
@@ -59,7 +61,9 @@ impl Cache {
         let download = http.get(&source.url)?;
         let length = download.length;
         if let Some(needed) = length {
-            check_size(needed)?;
+            if source.entry.is_none() {
+                check_size(needed)?;
+            }
             self.check_space(needed)?;
         }
         let mut hash =
@@ -88,6 +92,9 @@ impl Cache {
             zip::ZipArchive::new(package).map_err(|error| invalid(error.to_string()))?;
         let entry = archive.by_name(entry).map_err(|error| invalid(error.to_string()))?;
         let size = entry.size();
+        if size > MAX_PACKAGED_FILE {
+            return Err(invalid(format!("it declares a file of {}", size_text(size))));
+        }
         check_size(size)?;
         self.check_space(size)?;
         let mut temporary = self.temporary(id)?;
