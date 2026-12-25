@@ -105,6 +105,14 @@ impl Target {
         self
     }
 
+    /// Any write can fail when the drive is removed, and that explains it better than the raw error.
+    fn explain<T>(&self, result: Result<T>) -> Result<T> {
+        match result {
+            Err(Error::UsbIo(_)) if !(self.is_connected)() => Err(Error::UsbRemoved),
+            result => result,
+        }
+    }
+
     fn check_connected(&self) -> Result<()> {
         if (self.is_connected)() { Ok(()) } else { Err(Error::UsbRemoved) }
     }
@@ -200,7 +208,7 @@ impl Engine {
                 cancel,
             )?,
         };
-        self.place(target, id, release, &source, report, cancel)
+        target.explain(self.place(target, id, release, &source, report, cancel))
     }
 
     pub fn roll_back(
@@ -219,7 +227,7 @@ impl Engine {
         let source = self.cache.find(id, release.sha256, cancel)?.ok_or_else(missing)?;
         release.path = destination(&state, id, release.path.group, &release.path.file_name)?;
         check_ownership(&store, &state, id, &release, cancel)?;
-        self.place(target, id, release, &source, report, cancel)
+        target.explain(self.place(target, id, release, &source, report, cancel))
     }
 
     fn place(

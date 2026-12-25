@@ -30,7 +30,7 @@ use windows::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Drive {
-    pub letter: char,
+    pub root: PathBuf,
     pub label: String,
     pub file_system: String,
     pub total: u64,
@@ -39,12 +39,15 @@ pub struct Drive {
 }
 
 impl Drive {
-    pub fn root(&self) -> PathBuf {
-        PathBuf::from(format!("{}:\\", self.letter))
+    pub fn is_same_volume(&self, other: &Self) -> bool {
+        self.root == other.root && self.serial == other.serial
     }
 
-    pub fn is_same_volume(&self, other: &Self) -> bool {
-        self.letter == other.letter && self.serial == other.serial
+    pub fn name(&self) -> String {
+        let letter = self.root.display().to_string();
+        let letter = letter.trim_end_matches('\\');
+        let label = if self.label.is_empty() { "Sin etiqueta" } else { &self.label };
+        format!("{letter} {label}")
     }
 }
 
@@ -155,7 +158,7 @@ fn describe(letter: char) -> io::Result<Drive> {
     }
     let (free, total) = space(&root)?;
     let (label, file_system) = (text(&label), text(&file_system));
-    Ok(Drive { letter, label, file_system, total, free, serial })
+    Ok(Drive { root, label, file_system, total, free, serial })
 }
 
 fn space(folder: &Path) -> io::Result<(u64, u64)> {
@@ -204,7 +207,7 @@ mod tests {
     fn reads_the_real_system_volume_without_administrator() {
         let system = system_volume().unwrap();
         assert!(Volume::query(system.letter).is_ok());
-        assert!(usb_drives().unwrap().iter().all(|drive| drive.letter != system.letter));
+        assert!(usb_drives().unwrap().iter().all(|drive| !drive.name().starts_with(system.letter)));
         assert!(describe(system.letter).unwrap().total > 0);
     }
 }

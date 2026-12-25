@@ -1,3 +1,4 @@
+pub mod app;
 pub mod cache;
 pub mod drives;
 pub mod engine;
@@ -8,6 +9,8 @@ pub mod http;
 pub mod index;
 pub mod manifest;
 pub mod names;
+pub mod selection;
+pub mod session;
 pub mod starter;
 pub mod state;
 pub mod version;

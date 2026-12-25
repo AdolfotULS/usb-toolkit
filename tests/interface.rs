@@ -1,0 +1,337 @@
+mod support;
+
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use egui_kittest::{Harness, kittest::Queryable};
+use sha2::Digest;
+use support::{Reply, Server, index_package};
+use tempfile::TempDir;
+use usb_toolkit::{
+    app::App,
+    drives::Drive,
+    engine::Status,
+    hash::Sha256,
+    http::HttpClient,
+    session::{Session, Sources},
+    starter::{Group, PROGRAMS},
+};
+
+const CPU_Z: &str = "CPUID.CPU-Z";
+const WINRAR: &str = "RARLab.WinRAR";
+const EXTRA: &str = "Some.Extra";
+/// A drive with this serial makes the whole query fail.
+const BROKEN: u32 = 666;
+
+struct Bench {
+    server: Server,
+    pc: TempDir,
+    usb: TempDir,
+    drives: Arc<Mutex<Vec<Drive>>>,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let usb = tempfile::tempdir().unwrap();
+        let drives = Arc::new(Mutex::new(vec![drive(usb.path(), 1)]));
+        let bench = Self { server: Server::start(), pc: tempfile::tempdir().unwrap(), usb, drives };
+        bench.publish("1.0");
+        bench
+    }
+
+    /// Every starter program shares one version; `Some.Extra` is only in the index.
+    fn publish(&self, version: &str) {
+        let ids = PROGRAMS.iter().map(|program| program.id).chain([EXTRA]);
+        let rows: Vec<_> = ids.clone().map(|id| (id, id, version)).collect();
+        self.server.set("index", Reply::File(index_package(&rows)));
+        ids.for_each(|id| self.publish_program(id, version, None));
+    }
+
+    fn publish_program(&self, id: &str, version: &str, reply: Option<Reply>) {
+        let content = format!("{id} {version}").into_bytes();
+        let hash: Sha256 = <[u8; 32]>::from(sha2::Sha256::digest(&content)).into();
+        let file = format!("files/{version}/{}.exe", id.replace('+', ""));
+        let manifest = format!(
+            "PackageIdentifier: {id}\nInstallerType: exe\nInstallers:\n- Architecture: x64\n  \
+             InstallerUrl: {}\n  InstallerSha256: {hash}\n",
+            self.server.url(&file)
+        );
+        let id = id.replace('+', "%2B");
+        let folder = format!("{}/{}/{version}", id[..1].to_lowercase(), id.replace('.', "/"));
+        let path = format!("manifests/{folder}/{id}.installer.yaml");
+        self.server.set(&path, Reply::File(manifest.into()));
+        self.server.set(&file, reply.unwrap_or(Reply::File(content)));
+    }
+
+    fn open(&self) -> Session {
+        let drives = self.drives.clone();
+        let sources = Sources {
+            http: HttpClient::for_local_server(),
+            index_url: self.server.url("index"),
+            manifests_url: self.server.url("manifests/"),
+            drives: Arc::new(move || match drives.lock().unwrap().clone() {
+                drives if drives.iter().any(|drive| drive.serial == BROKEN) => {
+                    Err(std::io::Error::other("sin respuesta"))
+                }
+                drives => Ok(drives),
+            }),
+            drive_poll: Duration::from_millis(20),
+        };
+        Session::start(self.pc.path(), sources, Arc::new(|| {}))
+    }
+
+    fn open_ready(&self) -> Session {
+        let mut session = self.open();
+        wait(&mut session, |session| {
+            !session.is_refreshing() && !session.is_busy() && session.drive().is_some()
+        });
+        session
+    }
+}
+
+fn drive(root: &Path, serial: u32) -> Drive {
+    Drive {
+        root: root.into(),
+        label: "TALLER".into(),
+        file_system: "exFAT".into(),
+        total: 64_000_000_000,
+        free: 12_300_000_000,
+        serial,
+    }
+}
+
+fn wait(session: &mut Session, condition: impl Fn(&Session) -> bool) {
+    let start = Instant::now();
+    while !condition(session) {
+        assert!(start.elapsed() < Duration::from_secs(20), "the session never got ready");
+        thread::sleep(Duration::from_millis(5));
+        session.process_events();
+    }
+}
+
+fn finish(session: &mut Session) {
+    assert!(session.is_busy());
+    wait(session, |session| !session.is_busy());
+}
+
+fn status_of(session: &Session, id: &str) -> (Option<Status>, Option<String>) {
+    let mut rows = Group::ALL.into_iter().flat_map(|group| session.rows(group));
+    let row = rows.find(|row| row.id == id).unwrap();
+    (row.status, row.error)
+}
+
+#[test]
+fn fills_updates_and_rolls_back_a_usb() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    let selected = PROGRAMS.len() - 1;
+    assert_eq!(session.programs_to_apply().len(), selected, "HWiNFO starts unselected");
+    session.apply();
+    finish(&mut session);
+    assert!(session.programs_to_apply().is_empty() && session.programs_to_update().is_empty());
+    assert_eq!(status_of(&session, CPU_Z), (Some(Status::UpToDate), None));
+
+    bench.publish("2.0");
+    session.refresh_index();
+    wait(&mut session, |session| !session.is_refreshing());
+    assert_eq!(session.programs_to_update().len(), selected);
+    assert!(session.programs_to_apply().is_empty(), "applying does not update");
+    session.update_all();
+    finish(&mut session);
+    assert_eq!(status_of(&session, CPU_Z), (Some(Status::UpToDate), None));
+
+    session.roll_back(CPU_Z);
+    finish(&mut session);
+    assert_eq!(status_of(&session, CPU_Z), (Some(Status::Outdated), None));
+    assert_eq!(session.programs_to_update().len(), 1);
+}
+
+#[test]
+fn one_failure_does_not_stop_the_others() {
+    let bench = Bench::new();
+    bench.publish_program(CPU_Z, "1.0", Some(Reply::Status(404)));
+    let mut session = bench.open_ready();
+    session.apply();
+    finish(&mut session);
+    let (status, error) = status_of(&session, CPU_Z);
+    assert_eq!(status, Some(Status::NotInstalled));
+    assert!(error.unwrap().contains("404"));
+    assert_eq!(status_of(&session, WINRAR), (Some(Status::UpToDate), None));
+    assert_eq!(session.programs_to_apply().len(), 1);
+
+    bench.publish_program(CPU_Z, "1.0", None);
+    session.apply();
+    finish(&mut session);
+    assert_eq!(status_of(&session, CPU_Z), (Some(Status::UpToDate), None));
+}
+
+#[test]
+fn cancelling_stops_the_remaining_programs_without_errors() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    session.apply();
+    session.cancel();
+    finish(&mut session);
+    let rows = Group::ALL.into_iter().flat_map(|group| session.rows(group));
+    let failed: Vec<_> = rows.filter_map(|row| row.error).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(!session.programs_to_apply().is_empty());
+}
+
+#[test]
+fn works_offline_with_the_last_index() {
+    let bench = Bench::new();
+    drop(bench.open_ready());
+    bench.server.set("index", Reply::Status(503));
+    let session = bench.open_ready();
+    assert!(session.index_error().unwrap().contains("503"));
+    assert!(session.catalog().unwrap().find(CPU_Z).is_some());
+}
+
+#[test]
+fn remembers_programs_added_from_the_search() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    let found = session.search("extra")[0].clone();
+    session.add_program(&found.id, &found.name);
+    session.set_selected(CPU_Z, false);
+    let saved = bench.pc.path().join("selection.json");
+    wait(&mut session, |_| fs::read_to_string(&saved).is_ok_and(|text| text.contains(CPU_Z)));
+    drop(session);
+
+    let mut session = bench.open_ready();
+    let programs = session.programs_to_apply();
+    assert!(programs.contains(&(EXTRA.into(), Group::Custom)));
+    assert!(!programs.iter().any(|(id, _)| id == CPU_Z));
+    session.apply();
+    finish(&mut session);
+    assert!(bench.usb.path().join("Tools/Custom/Some.Extra.exe").exists());
+
+    session.remove_program(EXTRA);
+    assert_eq!(status_of(&session, EXTRA), (Some(Status::UpToDate), None), "still on the USB");
+}
+
+#[test]
+fn follows_the_drive_that_is_connected() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    let original = std::mem::take(&mut *bench.drives.lock().unwrap());
+    wait(&mut session, |session| session.drive().is_none());
+    assert!(session.notices().any(|notice| notice.contains("Se retiró")));
+    assert!(session.programs_to_apply().is_empty());
+
+    let other = tempfile::tempdir().unwrap();
+    *bench.drives.lock().unwrap() = [original, vec![drive(other.path(), 2)]].concat();
+    wait(&mut session, |session| session.drives().len() == 2);
+    assert!(session.drive().is_none(), "with several drives the user chooses");
+}
+
+#[test]
+fn explains_a_usb_removed_during_a_job_even_if_another_takes_its_place() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    let other = tempfile::tempdir().unwrap();
+    session.apply();
+    *bench.drives.lock().unwrap() = vec![drive(other.path(), 2)];
+    wait(&mut session, |session| {
+        !session.is_busy() && session.drive().is_some_and(|drive| drive.serial == 2)
+    });
+    assert!(session.notices().any(|notice| notice.contains("antes de terminar")));
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0, "nothing reaches the other USB");
+}
+
+#[test]
+fn a_failed_drive_query_is_reported_only_while_it_lasts() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    let original = bench.drives.lock().unwrap().clone();
+    *bench.drives.lock().unwrap() = vec![drive(bench.usb.path(), BROKEN)];
+    wait(&mut session, |session| session.notices().any(|notice| notice.contains("sin respuesta")));
+    *bench.drives.lock().unwrap() = original;
+    wait(&mut session, |session| session.notices().next().is_none());
+}
+
+#[test]
+fn nothing_can_be_applied_without_an_index() {
+    let bench = Bench::new();
+    bench.server.set("index", Reply::Status(503));
+    let session = bench.open_ready();
+    assert!(session.catalog().is_none() && session.programs_to_apply().is_empty());
+}
+
+#[test]
+fn an_unreadable_selection_is_never_overwritten() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bench = Bench::new();
+    let path = bench.pc.path().join("selection.json");
+    fs::write(&path, r#"{"custom":{"Some.Extra":{"name":"Extra","selected":true}}}"#).unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let mut session = bench.open_ready();
+    drop(lock);
+    assert!(session.notices().any(|notice| notice.contains("no se guardarán")));
+    session.set_selected(CPU_Z, false);
+    drop(session);
+    let session = bench.open_ready();
+    assert!(session.is_listed(EXTRA));
+}
+
+#[test]
+fn rebuilds_a_damaged_registry_on_request() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    session.apply();
+    finish(&mut session);
+    fs::write(bench.usb.path().join("Tools/.toolkit/state.json"), "broken").unwrap();
+    session.inspect();
+    finish(&mut session);
+    assert!(session.usb_error().is_some());
+    session.apply();
+    assert!(!session.is_busy(), "nothing is written while the registry is damaged");
+    session.rebuild_state();
+    finish(&mut session);
+    assert!(session.usb_error().is_none());
+    session.apply();
+    finish(&mut session);
+    assert_eq!(status_of(&session, CPU_Z), (Some(Status::UpToDate), None));
+}
+
+fn window(session: Session) -> Harness<'static, App> {
+    Harness::builder().with_size([960.0, 900.0]).build_eframe(|_| App::new(session))
+}
+
+fn wait_for_label(window: &mut Harness<App>, label: &str) {
+    let start = Instant::now();
+    while window.query_by_label(label).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never appeared: {label}");
+        thread::sleep(Duration::from_millis(5));
+        window.step();
+    }
+}
+
+#[test]
+fn the_window_drives_the_whole_flow() {
+    let bench = Bench::new();
+    bench.publish_program(CPU_Z, "1.0", Some(Reply::Status(404)));
+    let mut window = window(bench.open_ready());
+    window.step();
+    window.get_by_label("El uso comercial exige una licencia Pro.");
+    window.get_by_label("Aplicar selección (12)").click();
+    window.step();
+    wait_for_label(&mut window, "Aplicar selección (1)");
+    window.get_by_label("Error");
+    window.get_by_label_contains("respondió con el código 404");
+
+    window.get_by_label("Agregar programa").focus();
+    window.step();
+    window.get_by_label("Agregar programa").type_text("extra");
+    window.step();
+    window.step();
+    window.get_by_label("Agregar Some.Extra").click();
+    window.step();
+    wait_for_label(&mut window, "Aplicar selección (2)");
+}
