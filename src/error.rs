@@ -36,6 +36,18 @@ pub enum Error {
         "No se pudo usar la carpeta de datos de este PC: {0}. Revisa los permisos y el espacio libre."
     )]
     LocalIo(#[source] io::Error),
+    #[error(
+        "No se pudo leer o escribir en el USB: {0}. Comprueba que siga conectado y que no esté protegido contra escritura."
+    )]
+    UsbIo(#[source] io::Error),
+    #[error(
+        "El registro del USB (Tools\\.toolkit\\state.json) está dañado: {0}. Pulsa «Reconstruir registro» para guardar una copia y empezar uno nuevo; los programas del USB no se borran."
+    )]
+    DamagedState(String),
+    #[error(
+        "La carpeta {0} del USB es un enlace a otra ubicación. Por seguridad no se escribirá en ella; reemplázala por una carpeta normal."
+    )]
+    LinkedFolder(String),
     #[error("Operación cancelada.")]
     Cancelled,
 }
