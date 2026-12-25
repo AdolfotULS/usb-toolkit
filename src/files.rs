@@ -51,22 +51,21 @@ pub fn hash_from_disk(
 
 pub fn copy(
     source: &mut File,
-    target: &Path,
+    target: &mut File,
     cancel: &AtomicBool,
     progress: Progress,
     read_error: fn(io::Error) -> Error,
     write_error: fn(io::Error) -> Error,
 ) -> Result<()> {
-    let mut output = File::create(target).map_err(write_error)?;
     let mut block = aligned_block();
     let mut total = 0;
     loop {
         check_cancelled(cancel)?;
         let count = source.read(&mut block.0).map_err(read_error)?;
         if count == 0 {
-            return output.sync_all().map_err(write_error);
+            return target.sync_all().map_err(write_error);
         }
-        output.write_all(&block.0[..count]).map_err(write_error)?;
+        target.write_all(&block.0[..count]).map_err(write_error)?;
         total += count as u64;
         progress(total);
     }

@@ -80,9 +80,16 @@ impl Cache {
         progress: Progress,
         cancel: &AtomicBool,
     ) -> Result<()> {
-        let temporary = self.temporary(id)?;
+        let mut temporary = self.temporary(id)?;
         let mut source = File::open(source).map_err(Error::UsbIo)?;
-        files::copy(&mut source, temporary.path(), cancel, progress, Error::UsbIo, Error::LocalIo)?;
+        files::copy(
+            &mut source,
+            temporary.as_file_mut(),
+            cancel,
+            progress,
+            Error::UsbIo,
+            Error::LocalIo,
+        )?;
         let copied = files::hash_from_disk(temporary.path(), cancel, &mut |_| {}, Error::LocalIo)?;
         if copied != hash {
             return Err(Error::DamagedCopy);

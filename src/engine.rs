@@ -218,19 +218,22 @@ impl Engine {
 
         let partial = partial_path(&store, release.sha256);
         let total = Some(size);
+        let mut output = File::create_new(&partial).map_err(Error::UsbIo)?;
         let copied = files::copy(
             &mut source,
-            &partial,
+            &mut output,
             cancel,
             &mut |done| report(Progress { phase: Phase::Copying, done, total }),
             Error::LocalIo,
             Error::UsbIo,
-        )
-        .and_then(|()| {
-            let mut verified = |done| report(Progress { phase: Phase::Verifying, done, total });
-            files::hash_from_disk(&partial, cancel, &mut verified, Error::UsbIo)
-        })
-        .and_then(|hash| if hash == release.sha256 { Ok(()) } else { Err(Error::DamagedCopy) });
+        );
+        drop(output);
+        let copied = copied
+            .and_then(|()| {
+                let mut verified = |done| report(Progress { phase: Phase::Verifying, done, total });
+                files::hash_from_disk(&partial, cancel, &mut verified, Error::UsbIo)
+            })
+            .and_then(|hash| if hash == release.sha256 { Ok(()) } else { Err(Error::DamagedCopy) });
         if let Err(error) = copied {
             // The next operation retries this cleanup if the drive is no longer there.
             let _ = fs::remove_file(&partial);
