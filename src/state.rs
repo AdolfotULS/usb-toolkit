@@ -29,6 +29,17 @@ pub struct ToolPath {
     pub file_name: String,
 }
 
+impl ToolPath {
+    /// USB file systems ignore case, so two paths that differ only in case are the same file.
+    fn key(&self) -> String {
+        self.to_string().to_uppercase()
+    }
+
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
 impl fmt::Display for ToolPath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}/{}", self.group.folder(), self.file_name)
@@ -72,20 +83,22 @@ pub struct Installed {
 pub struct State {
     format: u32,
     pub programs: BTreeMap<String, Installed>,
+    /// Replaced files that could not be deleted yet, for example because they were open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leftovers: Vec<ToolPath>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { format: FORMAT, programs: BTreeMap::new() }
+        Self { format: FORMAT, programs: BTreeMap::new(), leftovers: Vec::new() }
     }
 }
 
 impl State {
     pub fn owner_of(&self, path: &ToolPath) -> Option<&str> {
-        let key = path_key(path);
         self.programs
             .iter()
-            .find(|(_, installed)| path_key(&installed.release.path) == key)
+            .find(|(_, installed)| installed.release.path.is_same_file(path))
             .map(|(id, _)| id.as_str())
     }
 
@@ -97,7 +110,7 @@ impl State {
         let mut paths = HashSet::new();
         for (id, installed) in &self.programs {
             validate_entry(id, installed)?;
-            if !paths.insert(path_key(&installed.release.path)) {
+            if !paths.insert(installed.release.path.key()) {
                 return damaged(format!("ruta repetida: {}", installed.release.path));
             }
         }
@@ -116,11 +129,6 @@ pub(crate) fn validate_entry(id: &str, installed: &Installed) -> Result<()> {
         }
         None => Ok(()),
     }
-}
-
-/// USB file systems ignore case, so two paths that differ only in case are the same file.
-fn path_key(path: &ToolPath) -> String {
-    path.to_string().to_uppercase()
 }
 
 #[derive(Clone, Debug)]

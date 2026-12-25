@@ -1,0 +1,405 @@
+mod support;
+
+use std::{
+    fs, io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use sha2::Digest;
+use support::{Reply, Server};
+use tempfile::TempDir;
+use usb_toolkit::{
+    cache::Cache,
+    engine::{Engine, Found, Phase, Progress, Request, Status, Target, status},
+    error::{Error, Result},
+    hash::Sha256,
+    http::HttpClient,
+    starter::Group,
+};
+
+const ID: &str = "Some.App";
+const SIZE: usize = 3 * 1024 * 1024 + 17;
+
+struct Bench {
+    server: Server,
+    pc: TempDir,
+    usb: TempDir,
+    engine: Engine,
+    target: Target,
+    cancel: AtomicBool,
+}
+
+fn content(seed: u8) -> Vec<u8> {
+    (0..SIZE).map(|index| (index % 253) as u8 ^ seed).collect()
+}
+
+fn sha256(content: &[u8]) -> Sha256 {
+    <[u8; 32]>::from(sha2::Sha256::digest(content)).into()
+}
+
+impl Bench {
+    fn new() -> Self {
+        let (server, pc, usb) =
+            (Server::start(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let engine = Self::engine(&server, pc.path());
+        let target = Target::new(usb.path().into(), "exFAT".into());
+        Self { server, pc, usb, engine, target, cancel: AtomicBool::new(false) }
+    }
+
+    fn engine(server: &Server, cache: &Path) -> Engine {
+        let manifests = server.url("manifests/");
+        Engine::new(HttpClient::for_local_server(), manifests, Cache::new(cache.into()))
+    }
+
+    fn publish(&self, id: &str, version: &str, file_name: &str, content: Vec<u8>) {
+        self.publish_with_hash(id, version, file_name, sha256(&content), Reply::File(content));
+    }
+
+    fn publish_with_hash(
+        &self,
+        id: &str,
+        version: &str,
+        file_name: &str,
+        hash: Sha256,
+        reply: Reply,
+    ) {
+        let file = format!("files/{id}/{version}/{file_name}");
+        let manifest = format!(
+            "PackageIdentifier: {id}\nInstallerType: exe\nInstallers:\n- Architecture: x64\n  \
+             InstallerUrl: {}\n  InstallerSha256: {hash}\n",
+            self.server.url(&file)
+        );
+        let folder =
+            format!("manifests/{}/{}/{version}", id[..1].to_lowercase(), id.replace('.', "/"));
+        self.server.set(&format!("{folder}/{id}.installer.yaml"), Reply::File(manifest.into()));
+        self.server.set(&file, reply);
+    }
+
+    fn install(&self, id: &str, version: &str) -> Result<()> {
+        self.install_reporting(id, version, &mut |_| {})
+    }
+
+    fn install_reporting(
+        &self,
+        id: &str,
+        version: &str,
+        report: &mut dyn FnMut(Progress),
+    ) -> Result<()> {
+        let request = Request { id: id.into(), version: version.into(), group: Group::Essentials };
+        self.engine.install(&self.target, &request, report, &self.cancel)
+    }
+
+    fn roll_back(&self) -> Result<()> {
+        self.engine.roll_back(&self.target, ID, &mut |_| {}, &self.cancel)
+    }
+
+    fn found(&self, id: &str) -> Option<Found> {
+        self.engine.inspect(&self.target, &self.cancel).unwrap().remove(id)
+    }
+
+    fn usb_path(&self, path: &str) -> PathBuf {
+        self.usb.path().join("Tools").join(path)
+    }
+
+    fn installed_files(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.usb_path("Essentials"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_complete(&self, version: &str, content: &[u8]) {
+        let found = self.found(ID).unwrap();
+        assert!(found.intact);
+        assert_eq!(found.installed.release.version, version);
+        let path = self.usb_path(&found.installed.release.path.to_string());
+        assert!(fs::read(path).unwrap() == content, "wrong content for {version}");
+        assert_eq!(self.installed_files().len(), 1);
+        let system: Vec<_> = fs::read_dir(self.usb_path(".toolkit"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(system, ["state.json"]);
+    }
+}
+
+#[test]
+fn installs_updates_and_rolls_back() {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app-1.exe", content(1));
+    bench.publish(ID, "2.0", "app-2.exe", content(2));
+    assert_eq!(status(None, Some("1.0")), Status::NotInstalled);
+
+    let mut phases = Vec::new();
+    bench
+        .install_reporting(ID, "1.0", &mut |progress| {
+            if phases.last() != Some(&progress.phase) {
+                phases.push(progress.phase);
+            }
+        })
+        .unwrap();
+    use Phase::*;
+    assert_eq!(phases, [ReadingManifest, Downloading, Copying, Verifying]);
+    bench.assert_complete("1.0", &content(1));
+    let found = bench.found(ID).unwrap();
+    assert_eq!(status(Some(&found), Some("1.0")), Status::UpToDate);
+    assert_eq!(status(Some(&found), None), Status::UpToDate);
+    assert_eq!(status(Some(&found), Some("2.0")), Status::Outdated);
+    assert!(!bench.engine.can_roll_back(ID, &found.installed));
+
+    bench.install(ID, "2.0").unwrap();
+    bench.assert_complete("2.0", &content(2));
+    assert_eq!(bench.installed_files(), ["app-2.exe"], "the old version never stays on the USB");
+    assert!(bench.engine.can_roll_back(ID, &bench.found(ID).unwrap().installed));
+
+    bench.roll_back().unwrap();
+    bench.assert_complete("1.0", &content(1));
+    bench.roll_back().unwrap();
+    bench.assert_complete("2.0", &content(2));
+    assert_eq!(bench.server.requests("files/Some.App/2.0/app-2.exe"), 1);
+}
+
+#[test]
+fn saves_the_previous_version_from_a_usb_filled_on_another_pc() {
+    let mut bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.publish(ID, "2.0", "app.exe", content(2));
+    bench.install(ID, "1.0").unwrap();
+    let other_pc = tempfile::tempdir().unwrap();
+    bench.engine = Bench::engine(&bench.server, other_pc.path());
+    bench.install(ID, "2.0").unwrap();
+    bench.assert_complete("2.0", &content(2));
+    bench.roll_back().unwrap();
+    bench.assert_complete("1.0", &content(1));
+
+    let empty_pc = tempfile::tempdir().unwrap();
+    bench.engine = Bench::engine(&bench.server, empty_pc.path());
+    assert!(matches!(bench.roll_back(), Err(Error::PreviousNotCached(_))));
+    bench.assert_complete("1.0", &content(1));
+}
+
+#[test]
+fn failed_downloads_keep_the_installed_version() {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.install(ID, "1.0").unwrap();
+    let hash = sha256(&content(2));
+    type Check = fn(&Error) -> bool;
+    let cases: [(Reply, Check); 3] = [
+        (Reply::File(content(3)), |error| matches!(error, Error::HashMismatch(_))),
+        (Reply::Truncated(content(2)), |error| matches!(error, Error::IncompleteDownload { .. })),
+        (Reply::Status(403), |error| matches!(error, Error::HttpStatus { status: 403, .. })),
+    ];
+    for (reply, is_expected) in cases {
+        bench.publish_with_hash(ID, "2.0", "app.exe", hash, reply);
+        let error = bench.install(ID, "2.0").unwrap_err();
+        assert!(is_expected(&error), "{error}");
+        bench.assert_complete("1.0", &content(1));
+        let cached = fs::read_dir(bench.pc.path().join("some.app")).unwrap().count();
+        assert_eq!(cached, 1, "nothing unverified stays in the cache");
+    }
+}
+
+#[test]
+fn an_interruption_in_any_phase_leaves_a_complete_version() {
+    for phase in [Phase::Downloading, Phase::SavingPrevious, Phase::Copying, Phase::Verifying] {
+        for cancels in [true, false] {
+            let bench = Bench::new();
+            bench.publish(ID, "1.0", "app-1.exe", content(1));
+            bench.publish(ID, "2.0", "app-2.exe", content(2));
+            bench.install(ID, "1.0").unwrap();
+            fs::remove_dir_all(bench.pc.path().join("some.app")).unwrap();
+
+            // A panic stops the work at once, without any cleanup, as unplugging the drive does.
+            let mut interrupt = |progress: Progress| {
+                if progress.phase == phase && cancels {
+                    bench.cancel.store(true, Ordering::Relaxed);
+                } else if progress.phase == phase {
+                    std::panic::resume_unwind(Box::new("unplugged"));
+                }
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                bench.install_reporting(ID, "2.0", &mut interrupt)
+            }));
+            bench.cancel.store(false, Ordering::Relaxed);
+            match result {
+                Ok(result) => assert!(matches!(result, Err(Error::Cancelled)), "{phase:?}"),
+                Err(_) => assert!(!cancels),
+            }
+            bench.assert_complete("1.0", &content(1));
+            bench.install(ID, "2.0").unwrap();
+            bench.assert_complete("2.0", &content(2));
+        }
+    }
+}
+
+struct Interrupted {
+    bench: Bench,
+    partial: PathBuf,
+}
+
+/// Leaves the USB as it is right after the journal is written and before the final rename.
+fn interrupted_before_the_rename() -> Interrupted {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app-1.exe", content(1));
+    bench.publish(ID, "2.0", "app-2.exe", content(2));
+    bench.install(ID, "1.0").unwrap();
+    let old_state = fs::read(bench.usb_path(".toolkit/state.json")).unwrap();
+    bench.install(ID, "2.0").unwrap();
+    let new_state = fs::read(bench.usb_path(".toolkit/state.json")).unwrap();
+    let new_state: serde_json::Value = serde_json::from_slice(&new_state).unwrap();
+    let pending = serde_json::json!({ "id": ID, "installed": new_state["programs"][ID] });
+
+    let partial = bench.usb_path(&format!(".toolkit/{}.partial", sha256(&content(2))));
+    fs::rename(bench.usb_path("Essentials/app-2.exe"), &partial).unwrap();
+    fs::write(bench.usb_path("Essentials/app-1.exe"), content(1)).unwrap();
+    fs::write(bench.usb_path(".toolkit/state.json"), old_state).unwrap();
+    fs::write(bench.usb_path(".toolkit/pending.json"), pending.to_string()).unwrap();
+    Interrupted { bench, partial }
+}
+
+#[test]
+fn completes_a_replacement_interrupted_before_the_rename() {
+    let Interrupted { bench, .. } = interrupted_before_the_rename();
+    bench.assert_complete("2.0", &content(2));
+}
+
+#[test]
+fn completes_a_replacement_interrupted_after_the_rename() {
+    let Interrupted { bench, partial } = interrupted_before_the_rename();
+    fs::rename(partial, bench.usb_path("Essentials/app-2.exe")).unwrap();
+    bench.assert_complete("2.0", &content(2));
+}
+
+#[test]
+fn discards_an_interrupted_replacement_with_a_damaged_copy() {
+    let Interrupted { bench, partial } = interrupted_before_the_rename();
+    fs::write(partial, b"cut").unwrap();
+    bench.assert_complete("1.0", &content(1));
+
+    let Interrupted { bench, .. } = interrupted_before_the_rename();
+    fs::write(bench.usb_path(".toolkit/pending.json"), b"{ cut").unwrap();
+    bench.assert_complete("1.0", &content(1));
+}
+
+#[test]
+fn an_interrupted_replacement_never_overwrites_a_foreign_file() {
+    let Interrupted { bench, .. } = interrupted_before_the_rename();
+    let foreign = bench.usb_path("Essentials/app-2.exe");
+    fs::write(&foreign, b"mine").unwrap();
+    assert_eq!(bench.found(ID).unwrap().installed.release.version, "1.0");
+    assert_eq!(fs::read(foreign).unwrap(), b"mine");
+}
+
+#[test]
+fn checks_space_and_fat32_limit_before_writing() {
+    fn almost_full(_: &Path) -> io::Result<u64> {
+        Ok(1000)
+    }
+    let mut bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    let roomy = bench.target.clone();
+    bench.target = roomy.clone().with_free_space(almost_full);
+    let error = bench.install(ID, "1.0").unwrap_err();
+    assert!(matches!(error, Error::NoSpace { free: 1000, .. }), "{error}");
+    assert!(!bench.usb_path("").exists());
+
+    bench.target = roomy;
+    bench.install(ID, "1.0").unwrap();
+    bench.publish(ID, "2.0", "app.exe", content(2));
+    bench.target = bench.target.clone().with_free_space(almost_full);
+    assert!(matches!(bench.install(ID, "2.0"), Err(Error::NoSpace { .. })));
+    bench.assert_complete("1.0", &content(1));
+}
+
+#[test]
+fn never_touches_files_it_did_not_create() {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    let foreign = bench.usb_path("Essentials/APP.exe");
+    fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    fs::write(&foreign, b"mine").unwrap();
+    assert!(matches!(bench.install(ID, "1.0"), Err(Error::ForeignFile(_))));
+    assert_eq!(fs::read(&foreign).unwrap(), b"mine");
+    assert_eq!(bench.server.requests("files/Some.App/1.0/app.exe"), 0);
+
+    fs::write(&foreign, content(1)).unwrap();
+    bench.install(ID, "1.0").unwrap();
+    assert!(bench.found(ID).unwrap().intact, "an identical file is adopted");
+}
+
+#[test]
+fn detects_and_repairs_modified_or_missing_files() {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.install(ID, "1.0").unwrap();
+    let path = bench.usb_path("Essentials/app.exe");
+    let mut infected = content(1);
+    infected[100] ^= 1;
+    fs::write(&path, infected).unwrap();
+    assert_eq!(status(bench.found(ID).as_ref(), Some("2.0")), Status::Modified);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(status(bench.found(ID).as_ref(), Some("1.0")), Status::Modified);
+    bench.install(ID, "1.0").unwrap();
+    bench.assert_complete("1.0", &content(1));
+}
+
+#[test]
+fn programs_with_the_same_file_name_do_not_collide() {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "setup.exe", content(1));
+    bench.publish("Other.App", "1.0", "Setup.exe", content(2));
+    bench.install(ID, "1.0").unwrap();
+    bench.install("Other.App", "1.0").unwrap();
+    assert_eq!(bench.installed_files(), ["Setup (Other.App).exe", "setup.exe"]);
+    assert!(bench.found(ID).unwrap().intact && bench.found("Other.App").unwrap().intact);
+}
+
+#[test]
+fn an_open_old_file_is_deleted_later() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app-1.exe", content(1));
+    bench.publish(ID, "2.0", "app-2.exe", content(2));
+    bench.publish(ID, "3.0", "app-3.exe", content(3));
+    bench.install(ID, "1.0").unwrap();
+    const SHARE_READ: u32 = 1;
+    let open = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .open(bench.usb_path("Essentials/app-1.exe"))
+        .unwrap();
+    bench.install(ID, "2.0").unwrap();
+    assert_eq!(bench.installed_files(), ["app-1.exe", "app-2.exe"]);
+    drop(open);
+    bench.install(ID, "3.0").unwrap();
+    bench.assert_complete("3.0", &content(3));
+}
+
+#[test]
+fn a_damaged_state_blocks_changes_until_it_is_set_aside() {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.install(ID, "1.0").unwrap();
+    fs::write(bench.usb_path(".toolkit/state.json"), b"broken").unwrap();
+    assert!(matches!(bench.install(ID, "1.0"), Err(Error::DamagedState(_))));
+    bench.target.store().set_damaged_state_aside().unwrap();
+    bench.install(ID, "1.0").unwrap();
+    assert!(bench.found(ID).unwrap().intact, "the existing file is registered again");
+}
+
+#[test]
+fn a_corrupt_cache_is_downloaded_again() {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    let cached = bench.pc.path().join("some.app").join(sha256(&content(1)).to_string());
+    fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    fs::write(&cached, b"corrupt").unwrap();
+    bench.install(ID, "1.0").unwrap();
+    bench.assert_complete("1.0", &content(1));
+}
