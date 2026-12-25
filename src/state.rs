@@ -60,7 +60,7 @@ impl TryFrom<String> for ToolPath {
             .and_then(|(folder, name)| Some((Group::from_folder(folder)?, name)))
             .filter(|(_, name)| is_safe_file_name(name))
             .map(|(group, name)| Self { group, file_name: name.to_owned() })
-            .ok_or_else(|| format!("ruta no permitida: {text}"))
+            .ok_or_else(|| format!("path not allowed: {text}"))
     }
 }
 
@@ -111,7 +111,7 @@ impl State {
         for (id, installed) in &self.programs {
             validate_entry(id, installed)?;
             if !paths.insert(installed.release.path.key()) {
-                return damaged(format!("ruta repetida: {}", installed.release.path));
+                return damaged(format!("repeated path: {}", installed.release.path));
             }
         }
         Ok(self)
@@ -120,13 +120,11 @@ impl State {
 
 pub(crate) fn validate_entry(id: &str, installed: &Installed) -> Result<()> {
     if !is_valid_package_id(id) {
-        return Err(Error::DamagedState(format!("programa no válido: {id}")));
+        return Err(Error::DamagedState(format!("invalid program: {id}")));
     }
     let releases = [Some(&installed.release), installed.previous.as_ref()];
     match releases.into_iter().flatten().find(|release| !is_valid_version(&release.version)) {
-        Some(release) => {
-            Err(Error::DamagedState(format!("versión no válida: {}", release.version)))
-        }
+        Some(release) => Err(Error::DamagedState(format!("invalid version: {}", release.version))),
         None => Ok(()),
     }
 }
@@ -229,7 +227,7 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Err(error) => Err(error),
     }
     .map_err(|error| match error.kind() {
-        io::ErrorKind::InvalidData => Error::DamagedState("no es texto".into()),
+        io::ErrorKind::InvalidData => Error::DamagedState("it is not text".into()),
         _ => Error::UsbIo(error),
     })?;
     serde_json::from_str(&text).map(Some).map_err(|error| Error::DamagedState(error.to_string()))

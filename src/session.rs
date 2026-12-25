@@ -293,7 +293,7 @@ impl Session {
         self.catalog.as_ref()?.find(id).map(|package| package.version.as_str())
     }
 
-    /// Selected programs that are missing or damaged. Outdated ones belong to «Actualizar todo»,
+    /// Selected programs that are missing or damaged. Outdated ones belong to “Update all”,
     /// so going back to a previous version is not undone here.
     pub fn programs_to_apply(&self) -> Vec<(String, Group)> {
         self.programs_with(|row| {
@@ -457,7 +457,7 @@ impl Session {
             }
             Event::Drives(Err(error)) => {
                 self.drives_error = Some(format!(
-                    "Windows no permitió consultar las unidades: {error}. Reconecta el USB o reinicia la aplicación."
+                    "Windows could not list the drives: {error}. Reconnect the USB drive or restart the app."
                 ));
             }
             Event::Catalog(Ok(catalog)) => {
@@ -484,7 +484,7 @@ impl Session {
                 }
             }
             Event::SelectionNotSaved(error) => {
-                self.notice = Some(format!("No se guardó la selección. {error}"));
+                self.notice = Some(format!("The selection was not saved. {error}"));
             }
             Event::JobEnded => self.end_job(),
         }
@@ -526,11 +526,11 @@ impl Session {
         let was_interrupted = self.errors.values().any(|error| *error == removed);
         self.notice = Some(if was_interrupted {
             format!(
-                "Se retiró el USB {} antes de terminar. Vuelve a conectarlo y repite la operación.",
+                "The USB drive {} was removed before the operation finished. Reconnect it and try again.",
                 drive.name()
             )
         } else {
-            format!("Se retiró el USB {}.", drive.name())
+            format!("The USB drive {} was removed.", drive.name())
         });
         self.found = None;
         self.usb_error = None;

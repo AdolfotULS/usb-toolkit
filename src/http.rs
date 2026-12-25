@@ -70,8 +70,10 @@ impl HttpClient {
     pub fn get_text(&self, url: &Url, limit: u64) -> Result<String> {
         let mut bytes = Vec::new();
         self.get(url)?.save(&mut bytes, limit, &AtomicBool::new(false), &mut |_| {})?;
-        String::from_utf8(bytes)
-            .map_err(|_| Error::Network { host: host_of(url), detail: "respuesta ilegible".into() })
+        String::from_utf8(bytes).map_err(|_| Error::Network {
+            host: host_of(url),
+            detail: "unreadable response".into(),
+        })
     }
 
     fn request(&self, url: &Url, etag: Option<&str>) -> Result<Option<Download>> {
@@ -95,7 +97,7 @@ impl HttpClient {
                 }
             }
         }
-        Err(Error::Network { host: host_of(&url), detail: "demasiadas redirecciones".into() })
+        Err(Error::Network { host: host_of(&url), detail: "too many redirects".into() })
     }
 
     fn send(&self, url: &Url, etag: Option<&str>) -> Result<Response<ureq::Body>> {
@@ -184,7 +186,7 @@ fn location(headers: &HeaderMap) -> Option<String> {
 }
 
 fn host_of(url: &Url) -> String {
-    url.host_str().unwrap_or("el servidor").to_owned()
+    url.host_str().unwrap_or("the server").to_owned()
 }
 
 #[cfg(test)]

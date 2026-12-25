@@ -46,7 +46,7 @@ impl Drive {
     pub fn name(&self) -> String {
         let letter = self.root.display().to_string();
         let letter = letter.trim_end_matches('\\');
-        let label = if self.label.is_empty() { "Sin etiqueta" } else { &self.label };
+        let label = if self.label.is_empty() { "No label" } else { &self.label };
         format!("{letter} {label}")
     }
 }
@@ -88,7 +88,7 @@ fn system_volume() -> io::Result<SystemVolume> {
     let length = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) };
     let letter = char::from_u32(buffer[0].into())
         .filter(|letter| length > 0 && letter.is_ascii_alphabetic())
-        .ok_or_else(|| io::Error::other("Windows no informó cuál es el disco del sistema"))?
+        .ok_or_else(|| io::Error::other("Windows did not report which disk is the system disk"))?
         .to_ascii_uppercase();
     let disk = open_volume(letter).and_then(|device| disk_number(&device))?;
     Ok(SystemVolume { letter, disk })

@@ -65,7 +65,7 @@ pub fn manifest_url(base: &Url, id: &str, version: &str) -> Result<Url> {
 pub fn choose_installer(yaml: &str, id: &str, version: &str) -> Result<Installer> {
     let manifest: Manifest = serde_saphyr::from_str(yaml).map_err(|error| invalid(id, error))?;
     if !manifest.package_identifier.eq_ignore_ascii_case(id) {
-        return Err(invalid(id, "describe otro programa"));
+        return Err(invalid(id, "it describes another program"));
     }
     let (_, kind, chosen) = manifest
         .installers
@@ -86,13 +86,14 @@ pub fn choose_installer(yaml: &str, id: &str, version: &str) -> Result<Installer
         .min_by_key(|(rank, ..)| *rank)
         .ok_or_else(|| Error::NoCompatibleInstaller(id.to_owned()))?;
 
-    let url = chosen.installer_url.as_deref().ok_or_else(|| invalid(id, "falta la dirección"))?;
+    let url =
+        chosen.installer_url.as_deref().ok_or_else(|| invalid(id, "the address is missing"))?;
     let url: Url = url.parse().map_err(|error| invalid(id, error))?;
     let sha256 =
-        chosen.installer_sha256.as_deref().ok_or_else(|| invalid(id, "falta el SHA256"))?;
+        chosen.installer_sha256.as_deref().ok_or_else(|| invalid(id, "the SHA256 is missing"))?;
     let sha256 = sha256.parse().map_err(|error| invalid(id, error))?;
     let file_name = file_name(&url, &kind, id, version)
-        .ok_or_else(|| invalid(id, "el nombre del archivo no es seguro"))?;
+        .ok_or_else(|| invalid(id, "the file name is not safe"))?;
     Ok(Installer { url, sha256, file_name })
 }
 

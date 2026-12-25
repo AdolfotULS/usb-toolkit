@@ -16,7 +16,7 @@ impl FromStr for Sha256 {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        const INVALID: &str = "SHA256 no válido";
+        const INVALID: &str = "invalid SHA256";
         if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(INVALID);
         }
