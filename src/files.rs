@@ -14,6 +14,10 @@ use crate::{
 };
 
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const ERROR_CRC: i32 = 23;
+const ERROR_VIRUS_INFECTED: i32 = 225;
+const ERROR_FILE_CORRUPT: i32 = 1392;
+const DAMAGED_CONTENT: [i32; 3] = [ERROR_CRC, ERROR_VIRUS_INFECTED, ERROR_FILE_CORRUPT];
 const BLOCK: usize = 1024 * 1024;
 
 #[repr(C, align(4096))]
@@ -46,6 +50,21 @@ pub fn hash_from_disk(
         if count < BLOCK {
             return Ok(<[u8; 32]>::from(hasher.finalize()).into());
         }
+    }
+}
+
+/// `None` means that there is no usable content. Temporary failures, like a locked file or a drive
+/// that was removed, are errors: they say nothing about the content.
+pub fn usable_hash(path: &Path, cancel: &AtomicBool) -> Result<Option<Sha256>> {
+    match hash_from_disk(path, cancel, &mut |_| {}, Error::UsbIo) {
+        Ok(hash) => Ok(Some(hash)),
+        Err(Error::UsbIo(error))
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error().is_some_and(|code| DAMAGED_CONTENT.contains(&code)) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 

@@ -88,11 +88,11 @@ impl Bench {
         report: &mut dyn FnMut(Progress),
     ) -> Result<()> {
         let request = Request { id: id.into(), version: version.into(), group: Group::Essentials };
-        self.engine.install(&self.target, &request, report, &self.cancel)
+        self.engine.install(&self.target, &request, report, &self.cancel).map(drop)
     }
 
     fn roll_back(&self) -> Result<()> {
-        self.engine.roll_back(&self.target, ID, &mut |_| {}, &self.cancel)
+        self.engine.roll_back(&self.target, ID, &mut |_| {}, &self.cancel).map(drop)
     }
 
     fn found(&self, id: &str) -> Option<Found> {
@@ -150,12 +150,12 @@ fn installs_updates_and_rolls_back() {
     assert_eq!(status(Some(&found), Some("1.0")), Status::UpToDate);
     assert_eq!(status(Some(&found), None), Status::UpToDate);
     assert_eq!(status(Some(&found), Some("2.0")), Status::Outdated);
-    assert!(!bench.engine.can_roll_back(ID, &found.installed));
+    assert!(!found.can_roll_back);
 
     bench.install(ID, "2.0").unwrap();
     bench.assert_complete("2.0", &content(2));
     assert_eq!(bench.installed_files(), ["app-2.exe"], "the old version never stays on the USB");
-    assert!(bench.engine.can_roll_back(ID, &bench.found(ID).unwrap().installed));
+    assert!(bench.found(ID).unwrap().can_roll_back);
 
     bench.roll_back().unwrap();
     bench.assert_complete("1.0", &content(1));
@@ -402,4 +402,112 @@ fn a_corrupt_cache_is_downloaded_again() {
     fs::write(&cached, b"corrupt").unwrap();
     bench.install(ID, "1.0").unwrap();
     bench.assert_complete("1.0", &content(1));
+}
+
+fn lock_file(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+}
+
+#[test]
+fn recovery_never_discards_the_only_complete_copy() {
+    // FAT can lose the replaced file when the power goes in the middle of the rename.
+    let Interrupted { bench, partial } = interrupted_before_the_rename();
+    fs::remove_file(bench.usb_path("Essentials/app-1.exe")).unwrap();
+    let lock = lock_file(&partial);
+    assert!(matches!(bench.engine.inspect(&bench.target, &bench.cancel), Err(Error::UsbIo(_))));
+    bench.cancel.store(true, Ordering::Relaxed);
+    drop(lock);
+    assert!(matches!(bench.engine.inspect(&bench.target, &bench.cancel), Err(Error::Cancelled)));
+    bench.cancel.store(false, Ordering::Relaxed);
+    bench.assert_complete("2.0", &content(2));
+}
+
+#[test]
+fn a_file_in_use_is_reported_and_kept() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.publish(ID, "2.0", "app.exe", content(2));
+    bench.install(ID, "1.0").unwrap();
+    const SHARE_READ: u32 = 1;
+    let path = bench.usb_path("Essentials/app.exe");
+    let open = fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(path).unwrap();
+    assert!(matches!(bench.install(ID, "2.0"), Err(Error::FileInUse(_))));
+    bench.assert_complete("1.0", &content(1));
+    drop(open);
+    bench.install(ID, "2.0").unwrap();
+    bench.assert_complete("2.0", &content(2));
+}
+
+#[test]
+fn a_locked_old_version_is_never_lost() {
+    let mut bench = Bench::new();
+    bench.publish(ID, "1.0", "app-1.exe", content(1));
+    bench.publish(ID, "2.0", "app-2.exe", content(2));
+    bench.install(ID, "1.0").unwrap();
+    let other_pc = tempfile::tempdir().unwrap();
+    bench.engine = Bench::engine(&bench.server, other_pc.path());
+    let lock = lock_file(&bench.usb_path("Essentials/app-1.exe"));
+    assert!(matches!(bench.install(ID, "2.0"), Err(Error::UsbIo(_))));
+    drop(lock);
+    bench.assert_complete("1.0", &content(1));
+}
+
+#[test]
+fn a_usb_swapped_during_the_download_keeps_its_own_state() {
+    static IS_CONNECTED: AtomicBool = AtomicBool::new(true);
+    let mut bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.publish("Other.App", "1.0", "other.exe", content(2));
+    bench.install("Other.App", "1.0").unwrap();
+    let (tools, other_usb) = (bench.usb_path(""), bench.usb.path().join("other"));
+    let is_connected = || IS_CONNECTED.load(Ordering::Relaxed);
+    for reports_the_swap in [false, true] {
+        bench.target = Target::new(bench.usb.path().into(), "exFAT".into())
+            .with_connection_check(is_connected);
+        fs::rename(&tools, &other_usb).unwrap();
+        fs::remove_dir_all(bench.pc.path().join("some.app")).ok();
+        let mut swap = |progress: Progress| {
+            if progress.phase == Phase::Downloading && other_usb.exists() {
+                fs::rename(&other_usb, &tools).unwrap();
+                IS_CONNECTED.store(!reports_the_swap, Ordering::Relaxed);
+            }
+        };
+        let result = bench.install_reporting(ID, "1.0", &mut swap);
+        IS_CONNECTED.store(true, Ordering::Relaxed);
+        assert_eq!(matches!(result, Err(Error::UsbRemoved)), reports_the_swap);
+        assert!(bench.found("Other.App").unwrap().intact);
+    }
+}
+
+#[test]
+fn a_foreign_file_added_during_the_download_survives() {
+    for phase in [Phase::Downloading, Phase::Verifying] {
+        let bench = Bench::new();
+        bench.publish(ID, "1.0", "app.exe", content(1));
+        let foreign = bench.usb_path("Essentials/app.exe");
+        let mut add = |progress: Progress| {
+            if progress.phase == phase {
+                fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+                fs::write(&foreign, b"mine").unwrap();
+            }
+        };
+        let result = bench.install_reporting(ID, "1.0", &mut add);
+        assert!(matches!(result, Err(Error::ForeignFile(_))));
+        assert_eq!(fs::read(&foreign).unwrap(), b"mine");
+    }
+}
+
+#[test]
+fn a_journal_for_a_file_of_another_program_is_discarded() {
+    let bench = Bench::new();
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.install(ID, "1.0").unwrap();
+    let state = fs::read(bench.usb_path(".toolkit/state.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+    let pending = serde_json::json!({ "id": "Evil.App", "installed": state["programs"][ID] });
+    fs::write(bench.usb_path(".toolkit/pending.json"), pending.to_string()).unwrap();
+    bench.assert_complete("1.0", &content(1));
+    assert!(bench.found("Evil.App").is_none());
 }

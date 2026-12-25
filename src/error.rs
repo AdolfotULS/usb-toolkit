@@ -78,7 +78,13 @@ pub enum Error {
     )]
     ForeignFile(String),
     #[error(
-        "La versión anterior de {0} no está guardada en este PC, así que no se puede volver a ella."
+        "No se pudo reemplazar Tools/{0} porque está en uso. Cierra el programa si se ejecuta desde el USB y reintenta."
+    )]
+    FileInUse(String),
+    #[error("Se retiró el USB antes de terminar. Vuelve a conectarlo y repite la operación.")]
+    UsbRemoved,
+    #[error(
+        "La versión anterior de {0} no está guardada en este PC. Usa el PC con el que se actualizó este USB o descárgala desde la página oficial."
     )]
     PreviousNotCached(String),
     #[error("Operación cancelada.")]

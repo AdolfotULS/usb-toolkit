@@ -3,7 +3,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,10 @@ use crate::{
     manifest::fetch_installer,
     names::is_safe_file_name,
     starter::Group,
-    state::{Installed, Release, State, Store, ToolPath, read_json, validate_entry, write_json},
+    state::{
+        Installed, Release, State, Store, ToolPath, read_json, rename_durably, validate_entry,
+        write_json,
+    },
     version,
 };
 
@@ -56,6 +59,8 @@ pub enum Status {
 pub struct Found {
     pub installed: Installed,
     pub intact: bool,
+    /// Whether the previous version is saved on this PC.
+    pub can_roll_back: bool,
 }
 
 pub fn status(found: Option<&Found>, latest: Option<&str>) -> Status {
@@ -76,11 +81,12 @@ pub struct Target {
     root: PathBuf,
     file_system: String,
     free_space: fn(&Path) -> io::Result<u64>,
+    is_connected: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Target {
     pub fn new(root: PathBuf, file_system: String) -> Self {
-        Self { root, file_system, free_space: drives::free_space }
+        Self { root, file_system, free_space: drives::free_space, is_connected: Arc::new(|| true) }
     }
 
     /// Lets tests simulate a full drive.
@@ -88,6 +94,19 @@ impl Target {
     pub fn with_free_space(mut self, free_space: fn(&Path) -> io::Result<u64>) -> Self {
         self.free_space = free_space;
         self
+    }
+
+    /// Another USB can take the same letter during a long download.
+    pub fn with_connection_check(
+        mut self,
+        is_connected: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.is_connected = Arc::new(is_connected);
+        self
+    }
+
+    fn check_connected(&self) -> Result<()> {
+        if (self.is_connected)() { Ok(()) } else { Err(Error::UsbRemoved) }
     }
 
     pub fn store(&self) -> Store {
@@ -128,17 +147,24 @@ impl Engine {
         Self { http, manifests, cache }
     }
 
-    pub fn can_roll_back(&self, id: &str, installed: &Installed) -> bool {
+    fn can_roll_back(&self, id: &str, installed: &Installed) -> bool {
         installed.previous.as_ref().is_some_and(|release| self.cache.contains(id, release.sha256))
     }
 
     pub fn inspect(&self, target: &Target, cancel: &AtomicBool) -> Result<BTreeMap<String, Found>> {
+        target.check_connected()?;
         let store = target.store();
-        let state = load_recovered(&store)?;
+        let state = load_recovered(&store, cancel)?;
         let inspect = |(id, installed): (String, Installed)| {
-            let intact = is_intact(&store, &installed.release, cancel);
-            files::check_cancelled(cancel)?;
-            Ok((id, Found { installed, intact }))
+            let intact = match is_intact(&store, &installed.release, cancel) {
+                Err(Error::UsbIo(_)) => {
+                    target.check_connected()?;
+                    false
+                }
+                result => result?,
+            };
+            let can_roll_back = self.can_roll_back(&id, &installed);
+            Ok((id, Found { installed, intact, can_roll_back }))
         };
         state.programs.into_iter().map(inspect).collect()
     }
@@ -149,10 +175,11 @@ impl Engine {
         request: &Request,
         report: Report,
         cancel: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<Found> {
         let id = &request.id;
+        target.check_connected()?;
         let store = target.store();
-        let state = load_recovered(&store)?;
+        let state = load_recovered(&store, cancel)?;
         report(Progress { phase: Phase::ReadingManifest, done: 0, total: None });
         let installer = fetch_installer(&self.http, &self.manifests, id, &request.version)?;
         files::check_cancelled(cancel)?;
@@ -161,7 +188,7 @@ impl Engine {
             path: destination(&state, id, request.group, &installer.file_name)?,
             sha256: installer.sha256,
         };
-        check_ownership(&store, &state, &release)?;
+        check_ownership(&store, &state, id, &release, cancel)?;
         let source = match self.cache.find(id, release.sha256, cancel)? {
             Some(source) => source,
             None => self.cache.download(
@@ -173,7 +200,7 @@ impl Engine {
                 cancel,
             )?,
         };
-        self.place(target, state, id, release, &source, report, cancel)
+        self.place(target, id, release, &source, report, cancel)
     }
 
     pub fn roll_back(
@@ -182,30 +209,33 @@ impl Engine {
         id: &str,
         report: Report,
         cancel: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<Found> {
+        target.check_connected()?;
         let store = target.store();
-        let state = load_recovered(&store)?;
+        let state = load_recovered(&store, cancel)?;
         let missing = || Error::PreviousNotCached(id.to_owned());
         let installed = state.programs.get(id).ok_or_else(missing)?;
         let mut release = installed.previous.clone().ok_or_else(missing)?;
         let source = self.cache.find(id, release.sha256, cancel)?.ok_or_else(missing)?;
         release.path = destination(&state, id, release.path.group, &release.path.file_name)?;
-        check_ownership(&store, &state, &release)?;
-        self.place(target, state, id, release, &source, report, cancel)
+        check_ownership(&store, &state, id, &release, cancel)?;
+        self.place(target, id, release, &source, report, cancel)
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn place(
         &self,
         target: &Target,
-        state: State,
         id: &str,
         release: Release,
         source: &Path,
         report: Report,
         cancel: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<Found> {
+        // The download can take long enough for the USB, or its content, to change meanwhile.
+        target.check_connected()?;
         let store = target.store();
+        let state = load_recovered(&store, cancel)?;
+        check_ownership(&store, &state, id, &release, cancel)?;
         store.create_folders(release.path.group)?;
         let mut source = File::open(source).map_err(Error::LocalIo)?;
         let size = source.metadata().map_err(Error::LocalIo)?.len();
@@ -240,6 +270,8 @@ impl Engine {
             return Err(error);
         }
 
+        target.check_connected()?;
+        check_ownership(&store, &state, id, &release, cancel)?;
         let pending = Pending { id: id.to_owned(), installed: Installed { release, previous } };
         write_json(&pending_path(&store), &pending)?;
         let hashes: Vec<_> =
@@ -249,12 +281,16 @@ impl Engine {
                 .map(|release| release.sha256)
                 .collect();
         if let Err(error) = replace(&store, &pending) {
-            discard(&store, &pending);
+            if is_replaced_version_safe(&store, &state, id) {
+                discard(&store, &pending);
+            }
             return Err(error);
         }
+        let installed = pending.installed.clone();
         commit(&store, state, pending)?;
         self.cache.prune(id, &hashes);
-        Ok(())
+        let can_roll_back = self.can_roll_back(id, &installed);
+        Ok(Found { installed, intact: true, can_roll_back })
     }
 
     /// Falls back to the older version when the current file is damaged and not saved anywhere.
@@ -269,8 +305,7 @@ impl Engine {
         let release = &current.release;
         if self.cache.find(id, release.sha256, cancel)?.is_none() {
             let path = store.resolve(&release.path);
-            if !is_intact(store, release, cancel) {
-                files::check_cancelled(cancel)?;
+            if !is_intact(store, release, cancel)? {
                 return Ok(current.previous.clone());
             }
             let total = fs::metadata(&path).ok().map(|metadata| metadata.len());
@@ -287,13 +322,14 @@ impl Engine {
     }
 }
 
-fn load_recovered(store: &Store) -> Result<State> {
-    let state = finish_interrupted(store)?;
+fn load_recovered(store: &Store, cancel: &AtomicBool) -> Result<State> {
+    let state = finish_interrupted(store, cancel)?;
     remove_partials(store);
     Ok(state)
 }
 
-fn finish_interrupted(store: &Store) -> Result<State> {
+/// The partial copy can be the only complete version left, so a temporary failure keeps it.
+fn finish_interrupted(store: &Store, cancel: &AtomicBool) -> Result<State> {
     let state = store.load()?;
     let pending = match read_json::<Pending>(&pending_path(store)) {
         Ok(Some(pending)) if validate_entry(&pending.id, &pending.installed).is_ok() => pending,
@@ -305,25 +341,48 @@ fn finish_interrupted(store: &Store) -> Result<State> {
         }
     };
     let release = &pending.installed.release;
-    let never = AtomicBool::new(false);
-    let hash = |path: &Path| files::hash_from_disk(path, &never, &mut |_| {}, Error::UsbIo).ok();
-    let is_replaced = hash(&store.resolve(&release.path)) == Some(release.sha256);
-    let can_be_replaced = || {
-        hash(&partial_path(store, release.sha256)) == Some(release.sha256)
-            && owner_allows(&state, &pending.id, &release.path)
-            && check_ownership(store, &state, release).is_ok()
+    let is_allowed = match check_ownership(store, &state, &pending.id, release, cancel) {
+        Err(Error::ForeignFile(_)) => false,
+        result => result.map(|()| true)?,
     };
-    if is_replaced || (can_be_replaced() && replace(store, &pending).is_ok()) {
+    if is_allowed && is_intact(store, release, cancel)? {
         return commit(store, state, pending);
     }
-    discard(store, &pending);
-    Ok(state)
+    let partial = partial_path(store, release.sha256);
+    if !is_allowed || files::usable_hash(&partial, cancel)? != Some(release.sha256) {
+        discard(store, &pending);
+        return Ok(state);
+    }
+    match replace(store, &pending) {
+        Ok(()) => commit(store, state, pending),
+        Err(_) if is_replaced_version_safe(store, &state, &pending.id) => {
+            discard(store, &pending);
+            Ok(state)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn is_replaced_version_safe(store: &Store, state: &State, id: &str) -> bool {
+    let never = AtomicBool::new(false);
+    state
+        .programs
+        .get(id)
+        .is_none_or(|installed| is_intact(store, &installed.release, &never).unwrap_or(false))
 }
 
 fn replace(store: &Store, pending: &Pending) -> Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     let release = &pending.installed.release;
-    fs::rename(partial_path(store, release.sha256), store.resolve(&release.path))
-        .map_err(Error::UsbIo)
+    rename_durably(&partial_path(store, release.sha256), &store.resolve(&release.path)).map_err(
+        |error| match error.raw_os_error() {
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) => {
+                Error::FileInUse(release.path.to_string())
+            }
+            _ => Error::UsbIo(error),
+        },
+    )
 }
 
 fn commit(store: &Store, mut state: State, pending: Pending) -> Result<State> {
@@ -380,24 +439,39 @@ fn owner_allows(state: &State, id: &str, path: &ToolPath) -> bool {
     state.owner_of(path).is_none_or(|owner| owner == id)
 }
 
-fn check_ownership(store: &Store, state: &State, release: &Release) -> Result<()> {
+fn check_ownership(
+    store: &Store,
+    state: &State,
+    id: &str,
+    release: &Release,
+    cancel: &AtomicBool,
+) -> Result<()> {
     let path = &release.path;
+    let foreign = || Err(Error::ForeignFile(path.to_string()));
+    if !owner_allows(state, id, path) {
+        return foreign();
+    }
     let is_ours = state.owner_of(path).is_some()
         || state.leftovers.iter().any(|leftover| leftover.is_same_file(path));
-    let is_free = matches!(
-        fs::symlink_metadata(store.resolve(path)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound
-    );
-    if is_ours || is_free || is_intact(store, release, &AtomicBool::new(false)) {
-        Ok(())
-    } else {
-        Err(Error::ForeignFile(path.to_string()))
+    let is_free = || match fs::symlink_metadata(store.resolve(path)) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(Error::UsbIo(error)),
+    };
+    if is_ours || is_free()? {
+        return Ok(());
+    }
+    match is_intact(store, release, cancel) {
+        Ok(true) => Ok(()),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        // An unreadable file, or a folder with that name, is not ours either.
+        Ok(false) | Err(_) => foreign(),
     }
 }
 
-fn is_intact(store: &Store, release: &Release, cancel: &AtomicBool) -> bool {
-    files::hash_from_disk(&store.resolve(&release.path), cancel, &mut |_| {}, Error::UsbIo)
-        .is_ok_and(|hash| hash == release.sha256)
+fn is_intact(store: &Store, release: &Release, cancel: &AtomicBool) -> Result<bool> {
+    let hash = files::usable_hash(&store.resolve(&release.path), cancel)?;
+    Ok(hash == Some(release.sha256))
 }
 
 fn pending_path(store: &Store) -> PathBuf {

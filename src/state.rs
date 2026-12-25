@@ -248,9 +248,17 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         file.write_all(&content)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)
+        rename_durably(&temporary, path)
     };
     write().map_err(Error::UsbIo)
+}
+
+/// FAT has no journal: flushing after the rename keeps later deletions from reaching the drive first.
+pub(crate) fn rename_durably(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)?;
+    // An antivirus may hold the new file for a moment, and the rename itself already succeeded.
+    let _ = File::options().write(true).open(to).and_then(|file| file.sync_all());
+    Ok(())
 }
 
 #[cfg(test)]
