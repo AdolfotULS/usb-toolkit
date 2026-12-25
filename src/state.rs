@@ -148,12 +148,24 @@ impl Store {
     pub fn load(&self) -> Result<State> {
         self.check_folders()?;
         let file = self.state_file();
-        // A drive removed during a save can keep only the finished temporary copy.
-        let source = if file.exists() { file } else { temporary(&file) };
-        read_json::<State>(&source)?.map_or_else(|| Ok(State::default()), State::validate)
+        if !file.try_exists().map_err(Error::UsbIo)? {
+            // A drive removed during a save can keep only the finished temporary copy.
+            return match read_json::<State>(&temporary(&file))
+                .map(|state| state.map(State::validate))
+            {
+                Ok(Some(Ok(state))) => {
+                    fs::rename(temporary(&file), file).map_err(Error::UsbIo)?;
+                    Ok(state)
+                }
+                Err(error @ Error::UsbIo(_)) => Err(error),
+                _ => Ok(State::default()),
+            };
+        }
+        read_json::<State>(&file)?.map_or_else(|| Ok(State::default()), State::validate)
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
+        self.check_folders()?;
         write_json(&self.state_file(), state)
     }
 
@@ -173,6 +185,7 @@ impl Store {
     }
 
     pub fn create_folders(&self, group: Group) -> Result<()> {
+        self.check_folders()?;
         fs::create_dir_all(self.system_folder()).map_err(Error::UsbIo)?;
         fs::create_dir_all(self.tools.join(group.folder())).map_err(Error::UsbIo)?;
         self.check_folders()
@@ -218,7 +231,12 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let content = serde_json::to_vec_pretty(value).map_err(|error| Error::UsbIo(error.into()))?;
     let temporary = temporary(path);
     let write = || {
-        let mut file = File::create(&temporary)?;
+        // Creating it anew never follows a link left in its place.
+        match fs::remove_file(&temporary) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut file = File::create_new(&temporary)?;
         file.write_all(&content)?;
         file.sync_all()?;
         drop(file);
@@ -271,6 +289,27 @@ mod tests {
         store.save(&sample()).unwrap();
         fs::rename(store.state_file(), temporary(&store.state_file())).unwrap();
         assert_eq!(store.load().unwrap(), sample());
+        assert!(store.state_file().exists() && !temporary(&store.state_file()).exists());
+    }
+
+    #[test]
+    fn ignores_a_first_save_that_was_cut() {
+        let (_folder, store) = store_with("");
+        fs::remove_file(store.state_file()).unwrap();
+        fs::write(temporary(&store.state_file()), "{ \"format\"").unwrap();
+        assert_eq!(store.load().unwrap(), State::default());
+        store.save(&sample()).unwrap();
+        assert_eq!(store.load().unwrap(), sample());
+    }
+
+    #[test]
+    fn saving_never_writes_through_a_link() {
+        let (folder, store) = store_with("");
+        let outside = folder.path().join("outside.txt");
+        fs::write(&outside, "mine").unwrap();
+        fs::hard_link(&outside, temporary(&store.state_file())).unwrap();
+        store.save(&sample()).unwrap();
+        assert_eq!(fs::read_to_string(outside).unwrap(), "mine");
     }
 
     #[test]
@@ -329,5 +368,7 @@ mod tests {
         let store = Store::new(folder.path());
         assert!(matches!(store.load(), Err(Error::LinkedFolder(_))));
         assert!(matches!(store.create_folders(Group::Custom), Err(Error::LinkedFolder(_))));
+        assert!(matches!(store.save(&sample()), Err(Error::LinkedFolder(_))));
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

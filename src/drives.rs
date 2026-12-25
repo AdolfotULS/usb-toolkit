@@ -56,7 +56,7 @@ struct Volume {
 
 struct SystemVolume {
     letter: char,
-    disk: Option<u32>,
+    disk: u32,
 }
 
 pub fn usb_drives() -> io::Result<Vec<Drive>> {
@@ -77,7 +77,7 @@ pub fn free_space(folder: &Path) -> io::Result<u64> {
 }
 
 fn is_offered(volume: &Volume, system: &SystemVolume) -> bool {
-    volume.bus == BusTypeUsb && volume.letter != system.letter && Some(volume.disk) != system.disk
+    volume.bus == BusTypeUsb && volume.letter != system.letter && volume.disk != system.disk
 }
 
 fn system_volume() -> io::Result<SystemVolume> {
@@ -87,7 +87,7 @@ fn system_volume() -> io::Result<SystemVolume> {
         .filter(|letter| length > 0 && letter.is_ascii_alphabetic())
         .ok_or_else(|| io::Error::other("Windows no informó cuál es el disco del sistema"))?
         .to_ascii_uppercase();
-    let disk = open_volume(letter).and_then(|device| disk_number(&device)).ok();
+    let disk = open_volume(letter).and_then(|device| disk_number(&device))?;
     Ok(SystemVolume { letter, disk })
 }
 
@@ -186,7 +186,7 @@ mod tests {
 
     use super::*;
 
-    const SYSTEM: SystemVolume = SystemVolume { letter: 'C', disk: Some(0) };
+    const SYSTEM: SystemVolume = SystemVolume { letter: 'C', disk: 0 };
 
     #[test]
     fn offers_usb_volumes_only() {
@@ -203,7 +203,6 @@ mod tests {
     #[test]
     fn reads_the_real_system_volume_without_administrator() {
         let system = system_volume().unwrap();
-        assert!(system.disk.is_some());
         assert!(Volume::query(system.letter).is_ok());
         assert!(usb_drives().unwrap().iter().all(|drive| drive.letter != system.letter));
         assert!(describe(system.letter).unwrap().total > 0);
