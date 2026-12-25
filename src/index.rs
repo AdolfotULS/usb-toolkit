@@ -97,7 +97,7 @@ impl Catalog {
         let packages =
             read_packages(database).map_err(|error| Error::InvalidIndex(error.to_string()))?;
         if packages.is_empty() {
-            return Err(Error::InvalidIndex("no contiene programas".into()));
+            return Err(Error::InvalidIndex("it contains no programs".into()));
         }
         Ok(Self::new(packages, checked_at))
     }
@@ -163,7 +163,7 @@ fn extract_index(package: File, target: &mut File) -> Result<()> {
         target.write_all(&buffer[..count]).map_err(Error::LocalIo)?;
     }
     if copied > MAX_INDEX_SIZE {
-        return Err(Error::InvalidIndex("es demasiado grande".into()));
+        return Err(Error::InvalidIndex("it is too large".into()));
     }
     Ok(())
 }

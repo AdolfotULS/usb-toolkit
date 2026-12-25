@@ -2,24 +2,24 @@
 
 Aplicación de escritorio para Windows que llena y actualiza pendrives de mantenimiento. Eliges un USB, marcas programas y la app los descarga desde el fabricante, verifica su SHA256 y los copia sin ejecutarlos ni extraerlos.
 
-No necesita servidor, cuenta ni permisos de administrador. Consulta por sí misma el índice público de winget para saber cuál es la última versión de cada programa.
+No necesita servidor, cuenta ni permisos de administrador. Consulta por sí misma el índice público de winget para saber cuál es la última versión de cada programa. La interfaz está en inglés.
 
 ## Uso
 
 1. Conecta el USB y elígelo arriba. Solo aparecen unidades conectadas por USB, incluidos los SSD externos; el disco del sistema nunca se ofrece.
-2. Marca los programas que quieras. Con «Agregar programa» puedes buscar cualquier otro del índice; la selección queda guardada en el PC.
-3. Pulsa **Aplicar selección** para copiar los que faltan y reparar los modificados.
-4. Pulsa **Actualizar todo** para actualizar los programas desactualizados del USB.
+2. Marca los programas que quieras. Con **Add program** puedes buscar cualquier otro del índice; la selección queda guardada en el PC.
+3. Pulsa **Apply selection** para copiar los que faltan y reparar los modificados.
+4. Pulsa **Update all** para actualizar los programas desactualizados del USB.
 
 | Estado | Significado |
 | --- | --- |
-| No instalado | No está en el USB |
-| Al día | Coincide con la última versión del índice |
-| Desactualizado | Hay una versión más nueva |
-| Modificado | El archivo falta, no se puede leer o cambió desde que se copió |
+| Not installed | No está en el USB |
+| Up to date | Coincide con la última versión del índice |
+| Outdated | Hay una versión más nueva |
+| Modified | El archivo falta, no se puede leer o cambió desde que se copió |
 | Error | La última operación falló; debajo se explica por qué y qué hacer |
 
-**Volver a…** restaura la versión anterior si está guardada en ese PC. «Aplicar selección» no la vuelve a actualizar, pero «Actualizar todo» sí.
+**Restore** restaura la versión anterior si está guardada en ese PC. **Apply selection** no la vuelve a actualizar, pero **Update all** sí.
 
 Desmarcar un programa no lo borra del USB.
 

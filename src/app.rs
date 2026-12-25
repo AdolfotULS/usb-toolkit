@@ -74,8 +74,8 @@ fn show_drive(session: &mut Session, ui: &mut Ui) {
         let label = ui.label("USB");
         let text = match session.drive() {
             Some(drive) => describe(drive),
-            None if session.drives().is_empty() => "Conecta un USB".into(),
-            None => "Elige un USB".into(),
+            None if session.drives().is_empty() => "Connect a USB drive".into(),
+            None => "Choose a USB drive".into(),
         };
         ui.add_enabled_ui(!session.is_busy() && !session.drives().is_empty(), |ui| {
             ComboBox::from_id_salt("drive")
@@ -95,7 +95,7 @@ fn show_drive(session: &mut Session, ui: &mut Ui) {
                 .labelled_by(label.id);
         });
         let can_inspect = session.drive().is_some() && !session.is_busy();
-        if ui.add_enabled(can_inspect, Button::new("Revisar de nuevo")).clicked() {
+        if ui.add_enabled(can_inspect, Button::new("Check again")).clicked() {
             session.inspect();
         }
     });
@@ -107,7 +107,7 @@ fn show_drive(session: &mut Session, ui: &mut Ui) {
         .map(|error| (error.to_string(), matches!(error, Error::DamagedState(_))));
     if let Some((message, is_damaged)) = error {
         show_error(&message, ui);
-        if is_damaged && ui.button("Reconstruir registro").clicked() {
+        if is_damaged && ui.button("Rebuild registry").clicked() {
             session.rebuild_state();
         }
     }
@@ -115,18 +115,18 @@ fn show_drive(session: &mut Session, ui: &mut Ui) {
 
 fn describe(drive: &Drive) -> String {
     let (free, total) = (size_text(drive.free), size_text(drive.total));
-    format!("{} · {} · {free} libres de {total}", drive.name(), drive.file_system)
+    format!("{} · {} · {free} free of {total}", drive.name(), drive.file_system)
 }
 
 fn show_index(session: &mut Session, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         let checked_at = session.catalog().map(|catalog| catalog.checked_at);
         ui.label(match checked_at {
-            Some(checked_at) => format!("Índice de programas revisado {}.", age(checked_at)),
-            None if session.is_refreshing() => "Descargando el índice de programas…".into(),
-            None => "Sin índice de programas.".into(),
+            Some(checked_at) => format!("Program index checked {}.", age(checked_at)),
+            None if session.is_refreshing() => "Downloading the program index…".into(),
+            None => "No program index.".into(),
         });
-        if ui.add_enabled(!session.is_refreshing(), Button::new("Actualizar índice")).clicked() {
+        if ui.add_enabled(!session.is_refreshing(), Button::new("Refresh index")).clicked() {
             session.refresh_index();
         }
         if session.is_refreshing() {
@@ -134,22 +134,22 @@ fn show_index(session: &mut Session, ui: &mut Ui) {
         }
     });
     if let Some(error) = session.index_error() {
-        let suffix = if session.catalog().is_some() { " Se usa el último guardado." } else { "" };
-        show_error(&format!("No se actualizó el índice. {error}{suffix}"), ui);
+        let suffix = if session.catalog().is_some() { " The last saved one is used." } else { "" };
+        show_error(&format!("The index was not refreshed. {error}{suffix}"), ui);
     }
 }
 
 fn age(checked_at: Option<SystemTime>) -> String {
     let Some(elapsed) = checked_at.and_then(|time| time.elapsed().ok()) else {
-        return "en una fecha desconocida".into();
+        return "at an unknown date".into();
     };
     let minutes = elapsed.as_secs() / 60;
     match (minutes, minutes / 60, minutes / 60 / 24) {
-        (0, ..) => "hace un momento".into(),
-        (_, 0, _) => format!("hace {minutes} min"),
-        (_, hours, 0) => format!("hace {hours} h"),
-        (.., 1) => "hace 1 día".into(),
-        (.., days) => format!("hace {days} días"),
+        (0, ..) => "just now".into(),
+        (_, 0, _) => format!("{minutes} min ago"),
+        (_, hours, 0) => format!("{hours} h ago"),
+        (.., 1) => "1 day ago".into(),
+        (.., days) => format!("{days} days ago"),
     }
 }
 
@@ -161,18 +161,20 @@ fn show_actions(session: &mut Session, ui: &mut Ui) {
         let (missing, outdated) =
             (session.programs_to_apply().len(), session.programs_to_update().len());
         let is_ready = !session.is_busy();
-        let apply = Button::new(format!("Aplicar selección ({missing})"));
+        let apply = Button::new(format!("Apply selection ({missing})"));
         if ui
             .add_enabled(is_ready && missing > 0, apply)
-            .on_hover_text("Copia los programas marcados que faltan y repara los modificados")
+            .on_hover_text(
+                "Copies the selected programs that are missing and repairs the modified ones",
+            )
             .clicked()
         {
             session.apply();
         }
-        let update = Button::new(format!("Actualizar todo ({outdated})"));
+        let update = Button::new(format!("Update all ({outdated})"));
         if ui
             .add_enabled(is_ready && outdated > 0, update)
-            .on_hover_text("Actualiza todos los programas desactualizados del USB")
+            .on_hover_text("Updates every outdated program on the USB drive")
             .clicked()
         {
             session.update_all();
@@ -180,12 +182,12 @@ fn show_actions(session: &mut Session, ui: &mut Ui) {
         if session.is_busy() {
             ui.spinner();
             if session.is_cancelling() {
-                ui.label("Cancelando…");
+                ui.label("Cancelling…");
             } else {
                 if session.is_inspecting() {
-                    ui.label("Revisando los archivos del USB…");
+                    ui.label("Checking the files on the USB drive…");
                 }
-                if ui.button("Cancelar").clicked() {
+                if ui.button("Cancel").clicked() {
                     session.cancel();
                 }
             }
@@ -195,8 +197,8 @@ fn show_actions(session: &mut Session, ui: &mut Ui) {
 
 fn show_search(session: &mut Session, query: &mut String, ui: &mut Ui) {
     ui.horizontal(|ui| {
-        let label = ui.label("Agregar programa");
-        let hint = "Busca por nombre o ID en todo el índice";
+        let label = ui.label("Add program");
+        let hint = "Search the whole index by name or ID";
         ui.add(TextEdit::singleline(query).hint_text(hint).desired_width(f32::INFINITY))
             .labelled_by(label.id);
     });
@@ -209,19 +211,19 @@ fn show_search(session: &mut Session, query: &mut String, ui: &mut Ui) {
         let results = session.search(query);
         if results.is_empty() {
             ui.label(if session.catalog().is_some() {
-                "Ningún programa coincide. Prueba con otra palabra."
+                "No program matches. Try another word."
             } else {
-                "Todavía no hay un índice donde buscar. Conéctate a internet y actualízalo."
+                "There is no index to search yet. Connect to the internet and refresh it."
             });
         }
         ScrollArea::vertical().max_height(SEARCH_HEIGHT).id_salt("results").show(ui, |ui| {
             for package in results {
                 ui.horizontal(|ui| {
                     if session.is_listed(&package.id) {
-                        ui.add_enabled(false, Button::new("Agregado"));
+                        ui.add_enabled(false, Button::new("Added"));
                     } else {
-                        let button = ui.button("Agregar");
-                        let name = format!("Agregar {}", package.name);
+                        let button = ui.button("Add");
+                        let name = format!("Add {}", package.name);
                         if button.accessible_name(name).clicked() {
                             added = Some((package.id.clone(), package.name.clone()));
                         }
@@ -244,10 +246,10 @@ fn show_group(session: &mut Session, group: Group, ui: &mut Ui) {
     }
     ui.add_space(10.0);
     ui.heading(match group {
-        Group::Diagnostics => "Diagnóstico",
+        Group::Diagnostics => "Diagnostics",
         Group::Drivers => "Drivers",
-        Group::Essentials => "Básicos",
-        Group::Custom => "Agregados",
+        Group::Essentials => "Essentials",
+        Group::Custom => "Custom",
     });
     for row in rows {
         ui.separator();
@@ -286,7 +288,7 @@ fn show_row(session: &mut Session, row: &Row, ui: &mut Ui) {
 fn show_name(session: &mut Session, row: &Row, ui: &mut Ui) {
     if !row.is_listed {
         ui.add(egui::Label::new(&row.name).truncate())
-            .on_hover_text("Está en el USB, pero no en la selección de este PC");
+            .on_hover_text("On the USB drive, but not in the selection on this PC");
         return;
     }
     let mut selected = row.selected;
@@ -309,16 +311,16 @@ fn versions(row: &Row) -> String {
 fn show_status(row: &Row, ui: &mut Ui) {
     let Colors { good, warning, error } = Colors::of(ui);
     match (row.activity, row.status) {
-        (Some(Activity::Waiting), _) => _ = ui.label("En espera"),
+        (Some(Activity::Waiting), _) => _ = ui.label("Waiting"),
         (Some(Activity::Running(progress)), _) => show_progress(progress, ui),
         _ if row.error.is_some() => _ = ui.colored_label(error, "Error"),
         (_, None) => _ = ui.weak("—"),
-        (_, Some(Status::NotInstalled)) => _ = ui.label("No instalado"),
-        (_, Some(Status::UpToDate)) => _ = ui.colored_label(good, "Al día"),
-        (_, Some(Status::Outdated)) => _ = ui.colored_label(warning, "Desactualizado"),
+        (_, Some(Status::NotInstalled)) => _ = ui.label("Not installed"),
+        (_, Some(Status::UpToDate)) => _ = ui.colored_label(good, "Up to date"),
+        (_, Some(Status::Outdated)) => _ = ui.colored_label(warning, "Outdated"),
         (_, Some(Status::Modified)) => {
-            ui.colored_label(error, "Modificado").on_hover_text(
-                "El archivo falta, no se puede leer o no es el que se copió. «Aplicar selección» lo reemplaza.",
+            ui.colored_label(error, "Modified").on_hover_text(
+                "The file is missing, unreadable or not the one that was copied. “Apply selection” replaces it.",
             );
         }
     }
@@ -326,16 +328,16 @@ fn show_status(row: &Row, ui: &mut Ui) {
 
 fn show_progress(progress: Progress, ui: &mut Ui) {
     let phase = match progress.phase {
-        Phase::ReadingManifest => "Consultando",
-        Phase::Downloading => "Descargando",
-        Phase::SavingPrevious => "Guardando anterior",
-        Phase::Copying => "Copiando",
-        Phase::Verifying => "Verificando",
+        Phase::ReadingManifest => "Reading manifest",
+        Phase::Downloading => "Downloading",
+        Phase::SavingPrevious => "Saving previous",
+        Phase::Copying => "Copying",
+        Phase::Verifying => "Verifying",
     };
     match progress.total {
         Some(total) if total > 0 => {
             let fraction = progress.done as f32 / total as f32;
-            let text = format!("{phase} {:.0} %", fraction * 100.0);
+            let text = format!("{phase} {:.0}%", fraction * 100.0);
             ui.add(ProgressBar::new(fraction).text(text).desired_width(STATUS_WIDTH));
         }
         _ => {
@@ -352,17 +354,17 @@ fn show_progress(progress: Progress, ui: &mut Ui) {
 fn show_row_action(session: &mut Session, row: &Row, ui: &mut Ui) {
     let is_ready = !session.is_busy();
     if let Some(previous) = &row.previous {
-        let button = Button::new(format!("Volver a {previous}")).truncate();
+        let button = Button::new(format!("Restore {previous}")).truncate();
         if ui
             .add_enabled(is_ready, button)
-            .on_hover_text("Copia al USB la versión anterior guardada en este PC")
+            .on_hover_text("Copies the previous version saved on this PC to the USB drive")
             .clicked()
         {
             session.roll_back(&row.id);
         }
     } else if row.is_custom && row.installed.is_none() {
-        let button = ui.add_enabled(is_ready, Button::new("Quitar"));
-        if button.accessible_name(format!("Quitar {}", row.name)).clicked() {
+        let button = ui.add_enabled(is_ready, Button::new("Remove"));
+        if button.accessible_name(format!("Remove {}", row.name)).clicked() {
             session.remove_program(&row.id);
         }
     }

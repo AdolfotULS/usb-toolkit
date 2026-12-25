@@ -46,7 +46,7 @@ pub const PROGRAMS: [StarterProgram; 13] = [
         name: "HWiNFO",
         group: Group::Diagnostics,
         selected: false,
-        notice: Some("El uso comercial exige una licencia Pro."),
+        notice: Some("Commercial use requires a Pro license."),
     },
     program("TechPowerUp.NVCleanstall", "NVCleanstall", Group::Drivers),
     program("Wagnardsoft.DisplayDriverUninstaller", "Display Driver Uninstaller", Group::Drivers),

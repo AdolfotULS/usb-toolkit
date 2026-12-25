@@ -37,10 +37,10 @@ fn main() -> eframe::Result {
                     App::new(Session::start(folder, Sources::default(), repaint))
                 }
                 (_, Some(Err(error))) => App::Blocked(format!(
-                    "usb-toolkit ya está abierta o no puede usar su carpeta de datos ({error}). Cierra la otra ventana y vuelve a abrirla."
+                    "usb-toolkit is already open or cannot use its data folder ({error}). Close the other window and open it again."
                 )),
                 _ => App::Blocked(
-                    "Windows no informó la carpeta de datos del usuario (LOCALAPPDATA). Reinicia la sesión de Windows e inténtalo de nuevo."
+                    "Windows did not report the user data folder (LOCALAPPDATA). Sign out of Windows, sign in and try again."
                         .into(),
                 ),
             }))

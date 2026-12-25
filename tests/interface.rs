@@ -76,7 +76,7 @@ impl Bench {
             manifests_url: self.server.url("manifests/"),
             drives: Arc::new(move || match drives.lock().unwrap().clone() {
                 drives if drives.iter().any(|drive| drive.serial == BROKEN) => {
-                    Err(std::io::Error::other("sin respuesta"))
+                    Err(std::io::Error::other("no response"))
                 }
                 drives => Ok(drives),
             }),
@@ -97,7 +97,7 @@ impl Bench {
 fn drive(root: &Path, serial: u32) -> Drive {
     Drive {
         root: root.into(),
-        label: "TALLER".into(),
+        label: "WORKSHOP".into(),
         file_system: "exFAT".into(),
         total: 64_000_000_000,
         free: 12_300_000_000,
@@ -222,7 +222,7 @@ fn follows_the_drive_that_is_connected() {
     let mut session = bench.open_ready();
     let original = std::mem::take(&mut *bench.drives.lock().unwrap());
     wait(&mut session, |session| session.drive().is_none());
-    assert!(session.notices().any(|notice| notice.contains("Se retiró")));
+    assert!(session.notices().any(|notice| notice.contains("was removed")));
     assert!(session.programs_to_apply().is_empty());
 
     let other = tempfile::tempdir().unwrap();
@@ -241,7 +241,7 @@ fn explains_a_usb_removed_during_a_job_even_if_another_takes_its_place() {
     wait(&mut session, |session| {
         !session.is_busy() && session.drive().is_some_and(|drive| drive.serial == 2)
     });
-    assert!(session.notices().any(|notice| notice.contains("antes de terminar")));
+    assert!(session.notices().any(|notice| notice.contains("before the operation finished")));
     assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0, "nothing reaches the other USB");
 }
 
@@ -251,7 +251,7 @@ fn a_failed_drive_query_is_reported_only_while_it_lasts() {
     let mut session = bench.open_ready();
     let original = bench.drives.lock().unwrap().clone();
     *bench.drives.lock().unwrap() = vec![drive(bench.usb.path(), BROKEN)];
-    wait(&mut session, |session| session.notices().any(|notice| notice.contains("sin respuesta")));
+    wait(&mut session, |session| session.notices().any(|notice| notice.contains("no response")));
     *bench.drives.lock().unwrap() = original;
     wait(&mut session, |session| session.notices().next().is_none());
 }
@@ -273,7 +273,7 @@ fn an_unreadable_selection_is_never_overwritten() {
     let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
     let mut session = bench.open_ready();
     drop(lock);
-    assert!(session.notices().any(|notice| notice.contains("no se guardarán")));
+    assert!(session.notices().any(|notice| notice.contains("will not be saved")));
     session.set_selected(CPU_Z, false);
     drop(session);
     let session = bench.open_ready();
@@ -319,19 +319,19 @@ fn the_window_drives_the_whole_flow() {
     bench.publish_program(CPU_Z, "1.0", Some(Reply::Status(404)));
     let mut window = window(bench.open_ready());
     window.step();
-    window.get_by_label("El uso comercial exige una licencia Pro.");
-    window.get_by_label("Aplicar selección (12)").click();
+    window.get_by_label("Commercial use requires a Pro license.");
+    window.get_by_label("Apply selection (12)").click();
     window.step();
-    wait_for_label(&mut window, "Aplicar selección (1)");
+    wait_for_label(&mut window, "Apply selection (1)");
     window.get_by_label("Error");
-    window.get_by_label_contains("respondió con el código 404");
+    window.get_by_label_contains("responded with code 404");
 
-    window.get_by_label("Agregar programa").focus();
+    window.get_by_label("Add program").focus();
     window.step();
-    window.get_by_label("Agregar programa").type_text("extra");
+    window.get_by_label("Add program").type_text("extra");
     window.step();
     window.step();
-    window.get_by_label("Agregar Some.Extra").click();
+    window.get_by_label("Add Some.Extra").click();
     window.step();
-    wait_for_label(&mut window, "Aplicar selección (2)");
+    wait_for_label(&mut window, "Apply selection (2)");
 }

@@ -15,12 +15,12 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - A locked or unreadable file is an error, not a damaged file. See `files::usable_hash`.
 - The state is read again after each download: another USB can have taken the letter.
 - `inspect` can write (it recovers), so `Session` runs one USB job at a time.
-- «Aplicar selección» does not update outdated programs, so it does not undo a rollback.
+- “Apply selection” does not update outdated programs, so it does not undo a rollback.
 - The HTTP client identifies itself as `usb-toolkit`. Do not imitate other clients to avoid a vendor's block.
 
 ## Conventions
 
-- Code, identifiers, files, branches and commits in English. UI, README, issues and PRs in Spanish.
+- Code, identifiers, files, branches, commits and the UI (errors included) in English. README, issues and PRs in Spanish.
 - Every visible error says what happened and what the user can do.
 - Network and disk work never runs on the UI thread.
 - The index, the manifests and the JSON files on the USB are untrusted: validate names and paths, HTTPS only.

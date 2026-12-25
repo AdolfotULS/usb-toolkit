@@ -4,114 +4,113 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("No se pudo conectar con {host}: {detail}. Revisa la conexión a internet y reintenta.")]
+    #[error("Could not connect to {host}: {detail}. Check your internet connection and try again.")]
     Network { host: String, detail: String },
     #[error(
-        "{host} respondió con el código {status}. El archivo puede haber sido retirado o el fabricante puede bloquear las descargas automáticas. Reintenta más tarde o descárgalo desde su página oficial."
+        "{host} responded with code {status}. The file may have been removed, or the vendor may block automatic downloads. Try again later or download it from the official website."
     )]
     HttpStatus { host: String, status: u16 },
     #[error(
-        "Se rechazó una dirección sin HTTPS ({0}). No se descargó nada; elige otro programa o descárgalo desde su página oficial."
+        "An address without HTTPS was rejected ({0}). Nothing was downloaded; choose another program or download it from the official website."
     )]
     InsecureUrl(String),
-    #[error("{host} superó el tamaño esperado para este archivo. Reintenta más tarde.")]
+    #[error("{host} sent more data than expected for this file. Try again later.")]
     ResponseTooLarge { host: String },
-    #[error("La descarga desde {host} se cortó antes de terminar. Revisa la conexión y reintenta.")]
-    IncompleteDownload { host: String },
     #[error(
-        "El índice de programas no es válido ({0}). Pulsa «Actualizar índice» para volver a descargarlo."
+        "The download from {host} stopped before it finished. Check your connection and try again."
     )]
+    IncompleteDownload { host: String },
+    #[error("The program index is not valid ({0}). Click “Refresh index” to download it again.")]
     InvalidIndex(String),
     #[error(
-        "Todavía no hay un índice de programas guardado. Conéctate a internet y pulsa «Actualizar índice»."
+        "There is no saved program index yet. Connect to the internet and click “Refresh index”."
     )]
     MissingIndex,
-    #[error("El manifiesto de {id} no es válido ({detail}). Reintenta más tarde.")]
+    #[error("The manifest for {id} is not valid ({detail}). Try again later.")]
     InvalidManifest { id: String, detail: String },
     #[error(
-        "{0} no ofrece un instalador compatible con Windows de 64 bits. Descárgalo desde su página oficial."
+        "{0} has no installer compatible with 64-bit Windows. Download it from the official website."
     )]
     NoCompatibleInstaller(String),
     #[error(
-        "No se pudo usar la carpeta de datos de este PC: {0}. Revisa los permisos y el espacio libre."
+        "Could not use the data folder on this PC: {0}. Check its permissions and the free space."
     )]
     LocalIo(#[source] io::Error),
     #[error(
-        "No se pudo leer o escribir en el USB: {0}. Comprueba que siga conectado y que no esté protegido contra escritura."
+        "Could not read or write the USB drive: {0}. Check that it is still connected and not write-protected."
     )]
     UsbIo(#[source] io::Error),
     #[error(
-        "El registro del USB (Tools\\.toolkit\\state.json) está dañado: {0}. Pulsa «Reconstruir registro» para guardar una copia y empezar uno nuevo; los programas del USB no se borran."
+        "The registry on the USB drive (Tools\\.toolkit\\state.json) is damaged: {0}. Click “Rebuild registry” to save a copy and start a new one; the programs on the USB drive are not deleted."
     )]
     DamagedState(String),
     #[error(
-        "La carpeta {0} del USB es un enlace a otra ubicación. Por seguridad no se escribirá en ella; reemplázala por una carpeta normal."
+        "The folder {0} on the USB drive is a link to another location. For safety, nothing will be written to it; replace it with a normal folder."
     )]
     LinkedFolder(String),
     #[error(
-        "El archivo de {0} no coincide con el SHA256 publicado, así que no se instaló. El manifiesto puede estar atrasado respecto del fabricante; reintenta en unas horas."
+        "The file for {0} does not match the published SHA256, so it was not installed. The manifest may be behind the vendor; try again in a few hours."
     )]
     HashMismatch(String),
     #[error(
-        "La copia en el USB no coincide con el original. Reintenta; si se repite, la unidad puede estar fallando."
+        "The copy on the USB drive does not match the original. Try again; if it keeps happening, the drive may be failing."
     )]
     DamagedCopy,
     #[error(
-        "No hay espacio suficiente en el USB: se necesitan {} y quedan {}. Libera espacio y reintenta.",
+        "Not enough space on the USB drive: {} needed, {} free. Free up some space and try again.",
         size_text(*needed),
         size_text(*free)
     )]
     NoSpace { needed: u64, free: u64 },
     #[error(
-        "No hay espacio suficiente en este PC para la descarga: se necesitan {} y quedan {}. Libera espacio y reintenta.",
+        "Not enough space on this PC for the download: {} needed, {} free. Free up some space and try again.",
         size_text(*needed),
         size_text(*free)
     )]
     NoLocalSpace { needed: u64, free: u64 },
     #[error(
-        "El archivo pesa {} y {file_system} admite como máximo 4 GB por archivo. Usa un USB con exFAT o NTFS.",
+        "The file is {} and {file_system} allows at most 4 GB per file. Use a USB drive with exFAT or NTFS.",
         size_text(*size)
     )]
     FileTooLarge { size: u64, file_system: String },
     #[error(
-        "Tools/{0} ya existe en el USB y no lo creó esta aplicación, así que no se modificó. Muévelo o cámbiale el nombre y reintenta."
+        "Tools/{0} already exists on the USB drive and was not created by this app, so it was left unchanged. Move or rename it and try again."
     )]
     ForeignFile(String),
     #[error(
-        "No se pudo reemplazar Tools/{0} porque está en uso. Cierra el programa si se ejecuta desde el USB y reintenta."
+        "Could not replace Tools/{0} because it is in use. Close the program if it is running from the USB drive and try again."
     )]
     FileInUse(String),
     #[error(
-        "La versión anterior de {0} no está guardada en este PC. Usa el PC con el que se actualizó este USB o descárgala desde la página oficial."
+        "The previous version of {0} is not saved on this PC. Use the PC that updated this USB drive or download it from the official website."
     )]
     PreviousNotCached(String),
-    #[error("Se retiró el USB antes de terminar. Vuelve a conectarlo y repite la operación.")]
+    #[error("The USB drive was removed before the operation finished. Reconnect it and try again.")]
     UsbRemoved,
-    #[error("{0} no figura en el índice de programas. Actualiza el índice o desmárcalo.")]
+    #[error("{0} is not in the program index. Refresh the index or unselect the program.")]
     NotInIndex(String),
     #[error(
-        "Ocurrió un error interno en la aplicación. Reintenta; si se repite, reinicia la aplicación."
+        "An internal error occurred in the app. Try again; if it keeps happening, restart the app."
     )]
     Internal,
     #[error(
-        "La selección guardada estaba dañada, así que se usa la inicial. Revisa los programas marcados."
+        "The saved selection was damaged, so the default one is used. Check the selected programs."
     )]
     DamagedSelection,
     #[error(
-        "No se pudo leer la selección guardada: {0}. Se usa la inicial y los cambios de esta sesión no se guardarán. Cierra la aplicación y vuelve a abrirla."
+        "Could not read the saved selection: {0}. The default one is used and changes made in this session will not be saved. Close the app and open it again."
     )]
     UnreadableSelection(#[source] io::Error),
-    #[error("Operación cancelada.")]
+    #[error("Operation cancelled.")]
     Cancelled,
 }
 
 pub fn size_text(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     let megabytes = bytes as f64 / MB;
-    let text = if megabytes >= 1024.0 {
+    if megabytes >= 1024.0 {
         format!("{:.1} GB", megabytes / 1024.0)
     } else {
         format!("{megabytes:.1} MB")
-    };
-    text.replace('.', ",")
+    }
 }
