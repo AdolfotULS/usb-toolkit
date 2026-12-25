@@ -1,0 +1,333 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{
+    error::{Error, Result},
+    hash::Sha256,
+    names::{is_safe_file_name, is_valid_package_id, is_valid_version},
+    starter::Group,
+};
+
+const FORMAT: u32 = 1;
+const MAX_STATE_SIZE: u64 = 16 * 1024 * 1024;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// Location of a program relative to `Tools`, always `<group>/<file name>`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ToolPath {
+    pub group: Group,
+    pub file_name: String,
+}
+
+impl fmt::Display for ToolPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.group.folder(), self.file_name)
+    }
+}
+
+impl From<ToolPath> for String {
+    fn from(path: ToolPath) -> Self {
+        path.to_string()
+    }
+}
+
+impl TryFrom<String> for ToolPath {
+    type Error = String;
+
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        text.split_once('/')
+            .and_then(|(folder, name)| Some((Group::from_folder(folder)?, name)))
+            .filter(|(_, name)| is_safe_file_name(name))
+            .map(|(group, name)| Self { group, file_name: name.to_owned() })
+            .ok_or_else(|| format!("ruta no permitida: {text}"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub version: String,
+    pub path: ToolPath,
+    pub sha256: Sha256,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Installed {
+    #[serde(flatten)]
+    pub release: Release,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Release>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    format: u32,
+    pub programs: BTreeMap<String, Installed>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { format: FORMAT, programs: BTreeMap::new() }
+    }
+}
+
+impl State {
+    pub fn owner_of(&self, path: &ToolPath) -> Option<&str> {
+        let key = path_key(path);
+        self.programs
+            .iter()
+            .find(|(_, installed)| path_key(&installed.release.path) == key)
+            .map(|(id, _)| id.as_str())
+    }
+
+    fn validate(self) -> Result<Self> {
+        let damaged = |detail: String| Err(Error::DamagedState(detail));
+        if self.format != FORMAT {
+            return damaged(format!("formato {} desconocido", self.format));
+        }
+        let mut paths = HashSet::new();
+        for (id, installed) in &self.programs {
+            validate_entry(id, installed)?;
+            if !paths.insert(path_key(&installed.release.path)) {
+                return damaged(format!("ruta repetida: {}", installed.release.path));
+            }
+        }
+        Ok(self)
+    }
+}
+
+pub(crate) fn validate_entry(id: &str, installed: &Installed) -> Result<()> {
+    if !is_valid_package_id(id) {
+        return Err(Error::DamagedState(format!("programa no válido: {id}")));
+    }
+    let releases = [Some(&installed.release), installed.previous.as_ref()];
+    match releases.into_iter().flatten().find(|release| !is_valid_version(&release.version)) {
+        Some(release) => {
+            Err(Error::DamagedState(format!("versión no válida: {}", release.version)))
+        }
+        None => Ok(()),
+    }
+}
+
+/// USB file systems ignore case, so two paths that differ only in case are the same file.
+fn path_key(path: &ToolPath) -> String {
+    path.to_string().to_uppercase()
+}
+
+#[derive(Clone, Debug)]
+pub struct Store {
+    tools: PathBuf,
+}
+
+impl Store {
+    pub fn new(usb_root: &Path) -> Self {
+        Self { tools: usb_root.join("Tools") }
+    }
+
+    pub fn resolve(&self, path: &ToolPath) -> PathBuf {
+        self.tools.join(path.group.folder()).join(&path.file_name)
+    }
+
+    pub(crate) fn system_folder(&self) -> PathBuf {
+        self.tools.join(".toolkit")
+    }
+
+    fn state_file(&self) -> PathBuf {
+        self.system_folder().join("state.json")
+    }
+
+    pub fn load(&self) -> Result<State> {
+        self.check_folders()?;
+        let file = self.state_file();
+        // A drive removed during a save can keep only the finished temporary copy.
+        let source = if file.exists() { file } else { temporary(&file) };
+        read_json::<State>(&source)?.map_or_else(|| Ok(State::default()), State::validate)
+    }
+
+    pub fn save(&self, state: &State) -> Result<()> {
+        write_json(&self.state_file(), state)
+    }
+
+    pub fn set_damaged_state_aside(&self) -> Result<()> {
+        self.check_folders()?;
+        let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        for file in [self.state_file(), temporary(&self.state_file())] {
+            let copy = file.with_extension(format!("damaged-{seconds}.json"));
+            match fs::rename(&file, copy) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(Error::UsbIo(error));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn create_folders(&self, group: Group) -> Result<()> {
+        fs::create_dir_all(self.system_folder()).map_err(Error::UsbIo)?;
+        fs::create_dir_all(self.tools.join(group.folder())).map_err(Error::UsbIo)?;
+        self.check_folders()
+    }
+
+    /// A junction inside `Tools` would redirect writes and deletions outside of it.
+    pub(crate) fn check_folders(&self) -> Result<()> {
+        let groups = Group::ALL.map(|group| self.tools.join(group.folder()));
+        for folder in [self.tools.clone(), self.system_folder()].into_iter().chain(groups) {
+            match fs::symlink_metadata(&folder) {
+                Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                    return Err(Error::LinkedFolder(folder.display().to_string()));
+                }
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(Error::UsbIo(error));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn temporary(file: &Path) -> PathBuf {
+    file.with_extension("json.tmp")
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let mut text = String::new();
+    match File::open(path) {
+        Ok(file) => file.take(MAX_STATE_SIZE).read_to_string(&mut text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => Error::DamagedState("no es texto".into()),
+        _ => Error::UsbIo(error),
+    })?;
+    serde_json::from_str(&text).map(Some).map_err(|error| Error::DamagedState(error.to_string()))
+}
+
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let content = serde_json::to_vec_pretty(value).map_err(|error| Error::UsbIo(error.into()))?;
+    let temporary = temporary(path);
+    let write = || {
+        let mut file = File::create(&temporary)?;
+        file.write_all(&content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    };
+    write().map_err(Error::UsbIo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(path: &str) -> Release {
+        Release {
+            version: "1.0".into(),
+            path: path.to_owned().try_into().unwrap(),
+            sha256: [7; 32].into(),
+        }
+    }
+
+    fn sample() -> State {
+        let installed = Installed {
+            release: release("Essentials/app.exe"),
+            previous: Some(release("Essentials/old.exe")),
+        };
+        State { programs: [("Some.App".to_owned(), installed)].into(), ..State::default() }
+    }
+
+    fn store_with(content: &str) -> (tempfile::TempDir, Store) {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path());
+        fs::create_dir_all(store.system_folder()).unwrap();
+        fs::write(store.state_file(), content).unwrap();
+        (folder, store)
+    }
+
+    #[test]
+    fn saves_and_loads_the_state() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = Store::new(folder.path());
+        assert_eq!(store.load().unwrap(), State::default());
+        store.create_folders(Group::Essentials).unwrap();
+        store.save(&sample()).unwrap();
+        assert_eq!(store.load().unwrap(), sample());
+    }
+
+    #[test]
+    fn recovers_the_finished_temporary_copy() {
+        let (_folder, store) = store_with("");
+        store.save(&sample()).unwrap();
+        fs::rename(store.state_file(), temporary(&store.state_file())).unwrap();
+        assert_eq!(store.load().unwrap(), sample());
+    }
+
+    #[test]
+    fn rejects_malicious_or_damaged_states() {
+        let valid = serde_json::to_string(&sample()).unwrap();
+        for broken in [
+            String::new(),
+            "{".to_owned(),
+            valid.replace("\"format\":1", "\"format\":9"),
+            valid.replace("Essentials/app.exe", "../../Windows/app.exe"),
+            valid.replace("Essentials/app.exe", "Essentials/../app.exe"),
+            valid.replace("Essentials/app.exe", "Essentials/..\\\\..\\\\app.exe"),
+            valid.replace("Essentials/app.exe", "C:/app.exe"),
+            valid.replace("Essentials/app.exe", ".toolkit/state.json"),
+            valid.replace("Essentials/old.exe", "Essentials/nul"),
+            valid.replace("Some.App", "..\\\\evil"),
+            valid.replace("1.0", "../1"),
+        ] {
+            let (_folder, store) = store_with(&broken);
+            assert!(matches!(store.load(), Err(Error::DamagedState(_))), "{broken}");
+            assert_eq!(fs::read_to_string(store.state_file()).unwrap(), broken);
+        }
+    }
+
+    #[test]
+    fn rejects_two_programs_that_share_a_file() {
+        let mut state = sample();
+        let other = Installed { release: release("Essentials/APP.exe"), previous: None };
+        assert_eq!(state.owner_of(&other.release.path), Some("Some.App"));
+        state.programs.insert("Other.App".into(), other);
+        let (_folder, store) = store_with(&serde_json::to_string(&state).unwrap());
+        assert!(matches!(store.load(), Err(Error::DamagedState(_))));
+    }
+
+    #[test]
+    fn sets_a_damaged_state_aside_without_losing_it() {
+        let (_folder, store) = store_with("broken");
+        store.set_damaged_state_aside().unwrap();
+        assert_eq!(store.load().unwrap(), State::default());
+        let copies = fs::read_dir(store.system_folder()).unwrap().flatten();
+        let contents: Vec<_> =
+            copies.map(|copy| fs::read_to_string(copy.path()).unwrap()).collect();
+        assert_eq!(contents, ["broken"]);
+    }
+
+    #[test]
+    fn refuses_folders_that_point_elsewhere() {
+        let (folder, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([folder.path().join("Tools"), outside.path().to_owned()])
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success());
+        let store = Store::new(folder.path());
+        assert!(matches!(store.load(), Err(Error::LinkedFolder(_))));
+        assert!(matches!(store.create_folders(Group::Custom), Err(Error::LinkedFolder(_))));
+    }
+}
