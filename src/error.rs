@@ -52,6 +52,10 @@ pub enum Error {
         "The file for {0} does not match the published SHA256, so it was not installed. The manifest may be behind the vendor; try again in a few hours."
     )]
     HashMismatch(String),
+    #[error("{vendor} The alternative source failed too: {mirror}")]
+    MirrorFailed { vendor: Box<Error>, mirror: Box<Error> },
+    #[error("The package with {id} is not valid ({detail}). Try again later.")]
+    InvalidPackage { id: String, detail: String },
     #[error(
         "The copy on the USB drive does not match the original. Try again; if it keeps happening, the drive may be failing."
     )]

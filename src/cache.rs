@@ -1,5 +1,6 @@
 use std::{
     fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::SystemTime,
@@ -13,7 +14,7 @@ use crate::{
     files::{self, Progress},
     hash::Sha256,
     http::HttpClient,
-    manifest::Installer,
+    mirrors::Source,
 };
 
 /// Besides the versions in use, one more stays for a second USB that is behind.
@@ -49,27 +50,62 @@ impl Cache {
         &self,
         http: &HttpClient,
         id: &str,
-        installer: &Installer,
+        source: &Source,
         check_size: &dyn Fn(u64) -> Result<()>,
         progress: &mut dyn FnMut(u64, Option<u64>),
         cancel: &AtomicBool,
     ) -> Result<PathBuf> {
         let mut temporary = self.temporary(id)?;
-        let download = http.get(&installer.url)?;
+        let download = http.get(&source.url)?;
         let length = download.length;
         if let Some(needed) = length {
             check_size(needed)?;
-            let free = free_space(&self.folder).map_err(Error::LocalIo)?;
-            if free < needed {
-                return Err(Error::NoLocalSpace { needed, free });
-            }
+            self.check_space(needed)?;
         }
-        let hash =
+        let mut hash =
             download.save(&mut temporary, u64::MAX, cancel, &mut |done| progress(done, length))?;
-        if hash != installer.sha256 {
+        if let Some(entry) = &source.entry {
+            temporary = self.extract(id, &temporary, entry, check_size, cancel)?;
+            hash = files::hash_from_disk(temporary.path(), cancel, &mut |_| {}, Error::LocalIo)?;
+        }
+        if hash != source.sha256 {
             return Err(Error::HashMismatch(id.to_owned()));
         }
         self.keep(id, hash, temporary)
+    }
+
+    fn extract(
+        &self,
+        id: &str,
+        package: &NamedTempFile,
+        entry: &str,
+        check_size: &dyn Fn(u64) -> Result<()>,
+        cancel: &AtomicBool,
+    ) -> Result<NamedTempFile> {
+        let invalid = |detail: String| Error::InvalidPackage { id: id.to_owned(), detail };
+        let package = package.reopen().map_err(Error::LocalIo)?;
+        let mut archive =
+            zip::ZipArchive::new(package).map_err(|error| invalid(error.to_string()))?;
+        let entry = archive.by_name(entry).map_err(|error| invalid(error.to_string()))?;
+        let size = entry.size();
+        check_size(size)?;
+        self.check_space(size)?;
+        let mut temporary = self.temporary(id)?;
+        files::copy(
+            // The declared size is untrusted, so it also limits what is written.
+            &mut entry.take(size),
+            temporary.as_file_mut(),
+            cancel,
+            &mut |_| {},
+            |error| invalid(error.to_string()),
+            Error::LocalIo,
+        )?;
+        Ok(temporary)
+    }
+
+    fn check_space(&self, needed: u64) -> Result<()> {
+        let free = free_space(&self.folder).map_err(Error::LocalIo)?;
+        if free < needed { Err(Error::NoLocalSpace { needed, free }) } else { Ok(()) }
     }
 
     pub fn preserve(

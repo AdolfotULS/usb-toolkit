@@ -8,6 +8,7 @@ pub mod hash;
 pub mod http;
 pub mod index;
 pub mod manifest;
+pub mod mirrors;
 pub mod names;
 pub mod selection;
 pub mod session;

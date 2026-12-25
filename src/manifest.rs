@@ -12,7 +12,7 @@ use crate::{
 pub const MANIFESTS_URL: &str =
     "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/";
 const MAX_MANIFEST_SIZE: u64 = 8 * 1024 * 1024;
-const PATH_SEGMENT: &AsciiSet =
+pub(crate) const PATH_SEGMENT: &AsciiSet =
     &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 const INSTALLER_EXTENSIONS: [&str; 7] =
     ["exe", "msi", "zip", "msix", "msixbundle", "appx", "appxbundle"];

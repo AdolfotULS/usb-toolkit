@@ -16,7 +16,8 @@ use crate::{
     files,
     hash::Sha256,
     http::HttpClient,
-    manifest::fetch_installer,
+    manifest::{Installer, fetch_installer},
+    mirrors::{self, Mirror, Source},
     names::is_safe_file_name,
     starter::Group,
     state::{
@@ -144,15 +145,30 @@ struct Pending {
     installed: Installed,
 }
 
+/// Another source can help with these; the rest are problems on this PC, the USB or the user's choice.
+fn is_source_failure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::HttpStatus { .. } | Error::Network { .. } | Error::IncompleteDownload { .. }
+    )
+}
+
 pub struct Engine {
     http: HttpClient,
     manifests: Url,
     cache: Cache,
+    mirrors: Vec<Mirror>,
 }
 
 impl Engine {
     pub fn new(http: HttpClient, manifests: Url, cache: Cache) -> Self {
-        Self { http, manifests, cache }
+        Self { http, manifests, cache, mirrors: mirrors::known() }
+    }
+
+    #[doc(hidden)]
+    pub fn with_mirrors(mut self, mirrors: Vec<Mirror>) -> Self {
+        self.mirrors = mirrors;
+        self
     }
 
     fn can_roll_back(&self, id: &str, installed: &Installed) -> bool {
@@ -199,16 +215,46 @@ impl Engine {
         check_ownership(&store, &state, id, &release, cancel)?;
         let source = match self.cache.find(id, release.sha256, cancel)? {
             Some(source) => source,
-            None => self.cache.download(
+            None => self.download(target, request, installer, report, cancel)?,
+        };
+        target.explain(self.place(target, id, release, &source, report, cancel))
+    }
+
+    fn download(
+        &self,
+        target: &Target,
+        request: &Request,
+        installer: Installer,
+        report: Report,
+        cancel: &AtomicBool,
+    ) -> Result<PathBuf> {
+        let mut download = |source: &Source| {
+            self.cache.download(
                 &self.http,
-                id,
-                &installer,
+                &request.id,
+                source,
                 &|size| target.check_capacity(size),
                 &mut |done, total| report(Progress { phase: Phase::Downloading, done, total }),
                 cancel,
-            )?,
+            )
         };
-        target.explain(self.place(target, id, release, &source, report, cancel))
+        let vendor = Source { url: installer.url.clone(), sha256: installer.sha256, entry: None };
+        let error = match download(&vendor) {
+            Err(error) if is_source_failure(&error) => error,
+            result => return result,
+        };
+        let mirror = self.mirrors.iter().find(|mirror| mirror.id == request.id);
+        let mirror = mirror.and_then(|mirror| mirror.source(&installer, &request.version));
+        let Some(mirror) = mirror else { return Err(error) };
+        download(&mirror).map_err(|failure| {
+            let is_invalid =
+                matches!(failure, Error::HashMismatch(_) | Error::InvalidPackage { .. });
+            if is_invalid || is_source_failure(&failure) {
+                Error::MirrorFailed { vendor: error.into(), mirror: failure.into() }
+            } else {
+                failure
+            }
+        })
     }
 
     pub fn roll_back(
