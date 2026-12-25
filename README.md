@@ -37,7 +37,7 @@ La caché conserva hasta tres versiones por programa. Se puede borrar con la app
 
 ## Límites
 
-- Algunos fabricantes bloquean las descargas automáticas. TechPowerUp (GPU-Z y NVCleanstall) responde con un error 404 a esta app; hay que descargarlos desde su página.
+- Algunos fabricantes bloquean las descargas automáticas. TechPowerUp responde con un error 404 a esta app, así que GPU-Z se obtiene del paquete de Chocolatey y NVCleanstall de SourceForge. No son fuentes oficiales: solo se acepta el archivo si su SHA256 es el que publica winget para el del fabricante. Pueden tardar en publicar una versión nueva; mientras tanto se conserva la que ya está en el USB.
 - El índice y los manifiestos los mantiene la comunidad de winget y pueden atrasarse. Si el archivo del fabricante ya cambió, el SHA256 no coincide y no se instala.
 - Se elige el instalador de 64 bits en inglés; si no existe, el neutro. Solo se usa otro idioma cuando el fabricante no ofrece ninguno de los dos. Un programa ya copiado en otro idioma cambia a inglés cuando sale su próxima versión.
 - FAT32 no admite archivos de más de 4 GB. Usa exFAT o NTFS si los necesitas.

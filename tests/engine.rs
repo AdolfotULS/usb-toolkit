@@ -8,7 +8,7 @@ use std::{
 };
 
 use sha2::Digest;
-use support::{Reply, Server};
+use support::{Reply, Server, zip_with};
 use tempfile::TempDir;
 use usb_toolkit::{
     cache::Cache,
@@ -16,6 +16,7 @@ use usb_toolkit::{
     error::{Error, Result},
     hash::Sha256,
     http::HttpClient,
+    mirrors::Mirror,
     starter::Group,
 };
 
@@ -202,6 +203,78 @@ fn failed_downloads_keep_the_installed_version() {
         bench.assert_complete("1.0", &content(1));
         let cached = fs::read_dir(bench.pc.path().join("some.app")).unwrap().count();
         assert_eq!(cached, 1, "nothing unverified stays in the cache");
+    }
+}
+
+fn bench_with_mirror(entry: Option<&str>) -> Bench {
+    let mut bench = Bench::new();
+    let url = format!("{}mirror/{{version}}/{{file}}", bench.server.base);
+    let mirror = Mirror { id: ID.into(), url, entry: entry.map(str::to_owned) };
+    bench.engine = Bench::engine(&bench.server, bench.pc.path()).with_mirrors(vec![mirror]);
+    bench
+}
+
+#[test]
+fn a_mirror_replaces_a_vendor_that_does_not_deliver() {
+    let packaged = zip_with("tools/app.exe", &content(1));
+    for (entry, reply) in [(None, content(1)), (Some("tools/{file}"), packaged)] {
+        let bench = bench_with_mirror(entry);
+        bench.publish_with_hash(ID, "1.0", "app.exe", sha256(&content(1)), Reply::Status(404));
+        bench.server.set("mirror/1.0/app.exe", Reply::File(reply));
+        bench.install(ID, "1.0").unwrap();
+        bench.assert_complete("1.0", &content(1));
+    }
+}
+
+#[test]
+fn only_the_packaged_file_has_to_fit_in_the_usb() {
+    let mut bench = bench_with_mirror(Some("tools/{file}"));
+    let mut package = content(9);
+    package.extend(zip_with("tools/app.exe", &content(1)));
+    bench.publish_with_hash(ID, "1.0", "app.exe", sha256(&content(1)), Reply::Status(404));
+    bench.server.set("mirror/1.0/app.exe", Reply::File(package));
+    bench.target = bench.target.with_free_space(|_| Ok(SIZE as u64));
+    bench.install(ID, "1.0").unwrap();
+    bench.assert_complete("1.0", &content(1));
+}
+
+#[test]
+fn a_package_that_declares_a_huge_file_is_rejected() {
+    let bench = bench_with_mirror(Some("tools/{file}"));
+    let huge = zip_with("tools/app.exe", &vec![0; 257 * 1024 * 1024]);
+    bench.publish_with_hash(ID, "1.0", "app.exe", sha256(&content(1)), Reply::Status(404));
+    bench.server.set("mirror/1.0/app.exe", Reply::File(huge));
+    let error = bench.install(ID, "1.0").unwrap_err();
+    assert!(error.to_string().contains("declares a file"), "{error}");
+}
+
+#[test]
+fn the_vendor_is_preferred_over_the_mirror() {
+    let bench = bench_with_mirror(None);
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.install(ID, "1.0").unwrap();
+    assert_eq!(bench.server.requests("mirror/1.0/app.exe"), 0);
+}
+
+#[test]
+fn a_mirror_with_another_file_installs_nothing() {
+    let cases = [
+        (None, Reply::File(content(2))),
+        (None, Reply::Status(404)),
+        (Some("tools/{file}"), Reply::File(zip_with("tools/app.exe", &content(2)))),
+        (Some("tools/{file}"), Reply::File(zip_with("tools/other.exe", &content(1)))),
+        (Some("tools/{file}"), Reply::File(content(1))),
+    ];
+    for (entry, reply) in cases {
+        let bench = bench_with_mirror(entry);
+        bench.publish_with_hash(ID, "1.0", "app.exe", sha256(&content(1)), Reply::Status(404));
+        bench.server.set("mirror/1.0/app.exe", reply);
+        let error = bench.install(ID, "1.0").unwrap_err();
+        assert!(matches!(error, Error::MirrorFailed { .. }), "{error}");
+        assert!(error.to_string().contains("404"), "the vendor's answer is explained too");
+        assert!(bench.found(ID).is_none());
+        let cached = fs::read_dir(bench.pc.path().join("some.app")).unwrap().count();
+        assert_eq!(cached, 0, "nothing unverified stays in the cache");
     }
 }
 

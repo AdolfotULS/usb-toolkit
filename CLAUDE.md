@@ -17,6 +17,7 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - `inspect` can write (it recovers), so `Session` runs one USB job at a time.
 - “Apply selection” does not update outdated programs, so it does not undo a rollback.
 - The HTTP client identifies itself as `usb-toolkit`. Do not imitate other clients to avoid a vendor's block.
+- `mirrors` lists other sources for files a vendor does not deliver. The vendor is tried first and the SHA256 always comes from the winget manifest, never from the mirror.
 
 ## Conventions
 

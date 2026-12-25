@@ -69,18 +69,18 @@ pub fn usable_hash(path: &Path, cancel: &AtomicBool) -> Result<Option<Sha256>> {
 }
 
 pub fn copy(
-    source: &mut File,
+    source: &mut impl Read,
     target: &mut File,
     cancel: &AtomicBool,
     progress: Progress,
-    read_error: fn(io::Error) -> Error,
+    read_error: impl Fn(io::Error) -> Error,
     write_error: fn(io::Error) -> Error,
 ) -> Result<()> {
     let mut block = aligned_block();
     let mut total = 0;
     loop {
         check_cancelled(cancel)?;
-        let count = source.read(&mut block.0).map_err(read_error)?;
+        let count = source.read(&mut block.0).map_err(&read_error)?;
         if count == 0 {
             return target.sync_all().map_err(write_error);
         }
