@@ -231,8 +231,8 @@ fn reads_what_a_description_says_about_its_files() {
         let text = inf("iaStorVD", "20.2.1.1016")
             .replace("CatalogFile=iaStorVD.cat", "CatalogFile=%CAT%\nCatalogFile.NTx86=x86.cat")
             .replace("iaStorVD.sys = 1,,", "iaStorVD.sys = 1,x64")
-            + "[SourceDisksFiles.x86]\nold.sys = 1\n[Strings]\nCAT=\"iaStorVD.cat\"\n\
-               [SourceDisksNames]\n1 = \"Intel, disk\",,,\\bin\n";
+            + "[SourceDisksFiles]\nhelper.dll = 1,x86\n[SourceDisksFiles.x86]\nold.sys = 1\n[Strings]\nCAT=\"iaStorVD.cat\"\n\
+               [SourceDisksNames]\n1 = \"Intel, disk; one\",,,\\bin\n";
         let text = text.replace("helper.dll = 1", "helper.dll = 2");
         // The name of the section is on the first line, after the mark of UTF-8.
         let text = text.trim_start_matches("; Intel\n");

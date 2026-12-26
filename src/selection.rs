@@ -10,6 +10,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     error::{Error, Result},
+    files,
     github::GithubTool,
     local::LocalTool,
     names::is_valid_package_id,
@@ -189,8 +190,7 @@ impl SelectionFile {
             fs::create_dir_all(folder)?;
             let mut file = NamedTempFile::new_in(folder)?;
             file.write_all(&serde_json::to_vec_pretty(selection)?)?;
-            file.persist(&self.0).map_err(|error| error.error)?;
-            Ok(())
+            files::persist(file.into_temp_path(), &self.0)
         };
         save().map_err(Error::LocalIo)
     }
@@ -198,7 +198,31 @@ impl SelectionFile {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+    };
+
     use super::*;
+
+    #[test]
+    fn is_saved_while_another_program_reads_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("selection.json");
+        let file = SelectionFile::new(path.clone());
+        let is_done = AtomicBool::new(false);
+        let failures = thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_done.load(Ordering::Relaxed) {
+                    let _ = fs::read(&path);
+                }
+            });
+            let failures = (0..60).filter_map(|_| file.save(&Selection::default()).err()).count();
+            is_done.store(true, Ordering::Relaxed);
+            failures
+        });
+        assert_eq!(failures, 0);
+    }
 
     #[test]
     fn starts_with_everything_but_hwinfo() {

@@ -443,7 +443,7 @@ impl Inf {
         let mut section = String::new();
         let mut values = Vec::new();
         for line in text.lines() {
-            let line = line.split(';').next().unwrap_or_default().trim();
+            let line = without_comment(line).trim();
             if let Some(name) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
                 section = name.trim().to_lowercase();
             } else if !line.is_empty() {
@@ -458,13 +458,15 @@ impl Inf {
         Self { text, values }
     }
 
-    /// Also reads the version of the section that is only for 64 bits.
-    fn section<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
-        let is_named = move |section: &str| {
-            section.strip_prefix(name).is_some_and(|rest| ["", ".amd64"].contains(&rest))
-        };
-        let values = self.values.iter().filter(move |(section, ..)| is_named(section));
+    fn section(&self, name: &str) -> impl Iterator<Item = (&str, &str)> {
+        let values = self.values.iter().filter(move |(section, ..)| section == name);
         values.map(|(_, key, value)| (key.as_str(), value.as_str()))
+    }
+
+    /// What the section only for 64 bits says replaces what the general one says.
+    fn section_for_64_bits(&self, name: &str) -> BTreeMap<&str, &str> {
+        let specific = format!("{name}.amd64");
+        self.section(name).chain(self.section(&specific)).collect()
     }
 
     /// Replaces the names between `%` with their text.
@@ -486,18 +488,20 @@ impl Inf {
         const CATALOG_KEYS: [&str; 3] = ["catalogfile", "catalogfile.nt", "catalogfile.ntamd64"];
         let catalogs = self.section("version").filter(|(key, _)| CATALOG_KEYS.contains(key));
         let disks: BTreeMap<_, _> = self
-            .section("sourcedisksnames")
+            .section_for_64_bits("sourcedisksnames")
+            .into_iter()
             .map(|(disk, value)| (disk, fields(value).into_iter().nth(3).unwrap_or_default()))
             .collect();
-        let sources = self.section("sourcedisksfiles").map(|(file, value)| {
-            let mut fields = fields(value).into_iter();
-            let disk = fields.next().unwrap_or_default().to_lowercase();
-            let disk = disks.get(disk.as_str()).map(String::as_str).unwrap_or_default();
-            let subfolder = fields.next().unwrap_or_default();
-            let path = self.resolve(&format!("{disk}/{subfolder}/{file}"));
-            let parts = path.split(['/', '\\']).map(str::trim);
-            parts.filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("/")
-        });
+        let sources =
+            self.section_for_64_bits("sourcedisksfiles").into_iter().map(|(file, value)| {
+                let mut fields = fields(value).into_iter();
+                let disk = fields.next().unwrap_or_default().to_lowercase();
+                let disk = disks.get(disk.as_str()).map(String::as_str).unwrap_or_default();
+                let subfolder = fields.next().unwrap_or_default();
+                let path = self.resolve(&format!("{disk}/{subfolder}/{file}"));
+                let parts = path.split(['/', '\\']).map(str::trim);
+                parts.filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("/")
+            });
         let files: BTreeSet<_> =
             catalogs.map(|(_, catalog)| self.resolve(catalog)).chain(sources).collect();
         for extension in [".cat", ".sys"] {
@@ -517,6 +521,15 @@ impl Inf {
             .filter(|version| is_valid_version(version))
             .ok_or_else(|| Error::InvalidDrivers(format!("{name} does not say its version")))
     }
+}
+
+fn without_comment(line: &str) -> &str {
+    let mut is_quoted = false;
+    let comment = line.find(|character| {
+        is_quoted ^= character == '"';
+        character == ';' && !is_quoted
+    });
+    comment.map_or(line, |start| &line[..start])
 }
 
 /// Splits a value by its commas, except the ones between quotes.

@@ -12,6 +12,7 @@ use crate::{
     rst,
     session::{Activity, ImportStep, Pick, ReleaseFiles, Row, Session},
     starter::Group,
+    version,
 };
 
 const VERSION_WIDTH: f32 = 190.0;
@@ -521,7 +522,9 @@ fn show_name(session: &mut Session, row: &Row, ui: &mut Ui) {
 
 /// The drive was filled on another PC that imported a newer version of Intel RST.
 fn has_newer_branch(row: &Row) -> bool {
-    row.is_listed && row.status == Some(Status::Unknown) && rst::branch_of(&row.id).is_some()
+    rst::branch_of(&row.id).is_some()
+        && matches!((&row.installed, &row.latest), (Some(installed), Some(latest))
+            if version::compare(installed, latest).is_gt())
 }
 
 fn versions(row: &Row) -> String {
@@ -560,7 +563,9 @@ fn show_status(row: &Row, ui: &mut Ui) {
             );
         }
         (_, Some(Status::Modified)) => {
-            ui.colored_label(error, "Modified").on_hover_text(if row.needs_confirmation {
+            ui.colored_label(error, "Modified").on_hover_text(if has_newer_branch(row) {
+                "Some file is missing or damaged, and this version is newer than the one that you imported on this PC. Import its SetupRST.exe or a newer one to repair it."
+            } else if row.needs_confirmation {
                 "Some file is missing, unreadable or not the one that was copied"
             } else {
                 "The file is missing, unreadable or not the one that was copied. “Apply selection” replaces it."

@@ -14,6 +14,7 @@ use url::Url;
 use crate::{
     error::{Error, Result},
     feeds::{Feeds, ORIGINS, Origin},
+    files,
     http::HttpClient,
     names::{is_own_id, is_valid_package_id, is_valid_version},
     starter::PROGRAMS,
@@ -72,7 +73,7 @@ impl IndexStore {
             serde_json::to_vec_pretty(&versions).map_err(|error| Error::LocalIo(error.into()))?;
         let mut file = NamedTempFile::new_in(&self.folder).map_err(Error::LocalIo)?;
         file.write_all(&content).map_err(Error::LocalIo)?;
-        file.persist(self.feeds_file()).map_err(|error| Error::LocalIo(error.error))?;
+        files::persist(file.into_temp_path(), &self.feeds_file()).map_err(Error::LocalIo)?;
         result
     }
 
@@ -112,7 +113,7 @@ impl IndexStore {
 
         // Without its etag the next refresh downloads again, so an interruption here is harmless.
         let _ = fs::remove_file(self.etag());
-        database.persist(self.database()).map_err(|error| Error::LocalIo(error.error))?;
+        files::persist(database, &self.database()).map_err(Error::LocalIo)?;
         fs::write(self.etag(), etag).map_err(Error::LocalIo)?;
         self.load()
     }

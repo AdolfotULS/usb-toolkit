@@ -70,9 +70,13 @@ pub fn run(program: &Path, arguments: &str, cancel: &AtomicBool) -> Result<u32> 
         nShow: SW_SHOWNORMAL,
         ..Default::default()
     };
-    let _com = Com::start();
-    // SAFETY: every text outlives the call.
-    if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
+    let started = {
+        // Only for this call: a thread with COM should not wait without processing messages.
+        let _com = Com::start();
+        // SAFETY: every text outlives the call.
+        unsafe { ShellExecuteExW(&mut info) }
+    };
+    if let Err(error) = started {
         let is_refused = error.code() == ERROR_CANCELLED.to_hresult();
         return Err(if is_refused { Error::PermissionRefused } else { failed(error) });
     }
