@@ -64,6 +64,8 @@ pub fn usable_hash(path: &Path, cancel: &AtomicBool) -> Result<Option<Sha256>> {
         {
             Ok(None)
         }
+        // A folder with the name of the file, which Windows reports as an access error.
+        Err(Error::UsbIo(_)) if path.is_dir() => Ok(None),
         Err(error) => Err(error),
     }
 }

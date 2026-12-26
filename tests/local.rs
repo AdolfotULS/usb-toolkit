@@ -426,3 +426,134 @@ fn cancelling_while_reading_changes_nothing() {
     assert!(matches!(bench.install_with(false, &mut cancel), Err(Error::Cancelled)));
     assert!(!bench.usb.path().join("Tools/Custom").exists());
 }
+
+#[test]
+fn a_file_that_could_not_be_deleted_and_was_edited_is_not_replaced_when_it_returns() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bench = Bench::new();
+    bench.install().unwrap();
+    fs::remove_dir_all(bench.source.join("old")).unwrap();
+    let path = bench.copied("old/b.dll");
+    let open = fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+    bench.install().unwrap();
+    fs::write(&path, "edited").unwrap();
+    drop(open);
+    bench.write("old/b.dll", "b 2");
+    assert!(matches!(bench.install(), Err(Error::ForeignFile(_))));
+    assert_eq!(bench.read("old/b.dll"), "edited");
+    fs::write(&path, "b").unwrap();
+    bench.install().unwrap();
+    assert_eq!(bench.read("old/b.dll"), "b 2");
+}
+
+#[test]
+fn a_folder_that_only_contains_another_one_is_copied_as_it_is() {
+    let bench = Bench::new();
+    fs::remove_dir_all(&bench.source).unwrap();
+    bench.write("bin/x64/a.exe", "one");
+    bench.install().unwrap();
+    assert_eq!(bench.read("bin/x64/a.exe"), "one");
+    let scan = local::scan(&bench.source, bench.usb.path(), &mut |_, _| {}, &bench.cancel);
+    assert_eq!(scan.unwrap().files, bench.found().installed.release.files);
+    bench.write("bin/x64/a.exe", "two");
+    bench.install().unwrap();
+    bench.roll_back(false).unwrap();
+    assert_eq!(bench.read("bin/x64/a.exe"), "one");
+}
+
+/// `old` stops being a folder and `lib/a.dll` starts being one.
+fn swap_files_and_folders(bench: &Bench) {
+    fs::remove_dir_all(bench.source.join("old")).unwrap();
+    fs::remove_file(bench.source.join("lib/a.dll")).unwrap();
+    bench.write("old", "file");
+    bench.write("lib/a.dll/inner/c.dll", "c");
+}
+
+#[test]
+fn a_file_can_become_a_folder_and_the_opposite() {
+    let bench = Bench::new();
+    bench.install().unwrap();
+    swap_files_and_folders(&bench);
+    bench.install().unwrap();
+    assert_eq!(
+        (bench.read("old"), bench.read("lib/a.dll/inner/c.dll")),
+        ("file".into(), "c".into())
+    );
+    assert!(bench.found().intact);
+    let state = fs::read_to_string(bench.state()).unwrap();
+    assert!(!state.contains("folder_leftovers"), "{state}");
+    bench.roll_back(false).unwrap();
+    assert_eq!((bench.read("old/b.dll"), bench.read("lib/a.dll")), ("b".into(), "a".into()));
+    assert!(bench.found().intact);
+}
+
+#[test]
+fn a_folder_with_files_of_the_user_is_never_replaced_by_a_file() {
+    let bench = Bench::new();
+    bench.install().unwrap();
+    swap_files_and_folders(&bench);
+    write(&bench.copied("old/notes.txt"), "mine");
+    for replaces_changes in [false, true] {
+        let error = bench.install_with(replaces_changes, &mut |_| {}).unwrap_err();
+        assert!(matches!(&error, Error::Obstructed(path) if path.ends_with("old")), "{error}");
+        assert_eq!(bench.read("old/notes.txt"), "mine");
+        assert!(bench.found().intact);
+        bench.assert_nothing_pending();
+    }
+}
+
+#[test]
+fn finishes_a_swap_of_files_and_folders_interrupted_at_any_point() {
+    let finished = Bench::new();
+    finished.install().unwrap();
+    let before = fs::read(finished.state()).unwrap();
+    swap_files_and_folders(&finished);
+    let installed = finished.install().unwrap().installed;
+    let pending = serde_json::json!({ "id": local::id_of(NAME), "installed": installed });
+    for step in 0..6 {
+        let bench = Bench::new();
+        bench.install().unwrap();
+        let system = bench.state().parent().unwrap().to_owned();
+        let partial = system.join(format!("{}.partial", installed.release.sha256));
+        write(&partial.join("old"), "file");
+        write(&partial.join("lib/a.dll/inner/c.dll"), "c");
+        fs::write(bench.state(), &before).unwrap();
+        fs::write(system.join("pending.json"), pending.to_string()).unwrap();
+        let steps: [&dyn Fn(); 5] = [
+            &|| fs::remove_file(bench.copied("lib/a.dll")).unwrap(),
+            &|| fs::remove_file(bench.copied("old/b.dll")).unwrap(),
+            &|| fs::remove_dir(bench.copied("old")).unwrap(),
+            &|| {
+                fs::create_dir_all(bench.copied("lib/a.dll/inner")).unwrap();
+                let name = "lib/a.dll/inner/c.dll";
+                fs::rename(partial.join(name), bench.copied(name)).unwrap();
+            },
+            &|| fs::rename(partial.join("old"), bench.copied("old")).unwrap(),
+        ];
+        steps[..step].iter().for_each(|step| step());
+        assert!(bench.found().intact, "{step}");
+        assert_eq!(bench.read("old"), "file", "{step}");
+        assert_eq!(bench.read("lib/a.dll/inner/c.dll"), "c", "{step}");
+        bench.assert_nothing_pending();
+    }
+}
+
+#[test]
+fn older_versions_cannot_finish_the_first_copy() {
+    let bench = Bench::new();
+    let system = bench.state().parent().unwrap().to_owned();
+    let blocked = bench.copied("run.cmd");
+    let mut block = |progress: Progress| {
+        if progress.phase == Phase::Verifying && !blocked.parent().unwrap().exists() {
+            // The move fails after `pending.json` is written.
+            fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            fs::write(blocked.parent().unwrap().join("tool.ini"), "default").unwrap();
+            let mut permissions = fs::metadata(bench.copied("tool.ini")).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(bench.copied("tool.ini"), permissions).unwrap();
+        }
+    };
+    assert!(bench.install_with(false, &mut block).is_err());
+    let state = fs::read_to_string(system.join("state.json")).unwrap();
+    assert!(state.contains("\"format\": 3"), "{state}");
+}

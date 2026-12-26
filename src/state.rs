@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
@@ -207,19 +207,24 @@ impl State {
             .map(|(id, _)| id.as_str())
     }
 
-    /// Keys of the files that this app copied into the folder of a program.
-    pub(crate) fn files_in(&self, folder: &ToolPath) -> HashSet<String> {
+    /// Keys of the files that this app copied into the folder of a program. One with a hash is only
+    /// ours while it has that content.
+    pub(crate) fn files_in(&self, folder: &ToolPath) -> HashMap<String, Option<Sha256>> {
         let installed = self
             .programs
             .values()
             .filter(|installed| installed.release.path.is_same_file(folder))
-            .flat_map(|installed| installed.release.files.keys());
+            .flat_map(|installed| installed.release.files.keys())
+            .map(|path| (path.key(), None));
         let leftovers = self
             .folder_leftovers
             .iter()
             .filter(|leftovers| leftovers.folder.is_same_file(folder))
-            .flat_map(|leftovers| &leftovers.files);
-        installed.chain(leftovers).map(InnerPath::key).collect()
+            .flat_map(|leftovers| {
+                let hash = |path| leftovers.hashes.get(path).copied();
+                leftovers.files.iter().map(move |path| (path.key(), hash(path)))
+            });
+        leftovers.chain(installed).collect()
     }
 
     fn validate(self) -> Result<Self> {
@@ -293,6 +298,16 @@ impl Store {
         read_json::<State>(&file)?.map_or_else(|| Ok(State::default()), State::validate)
     }
 
+    /// Older versions of the app must not finish an interrupted copy of one of these programs.
+    pub(crate) fn reserve_for(&self, id: &str, state: &State) -> Result<()> {
+        if !is_own_id(id) || state.format == FORMAT_WITH_OWN_PROGRAMS {
+            return Ok(());
+        }
+        self.check_folders()?;
+        let state = State { format: FORMAT_WITH_OWN_PROGRAMS, ..state.clone() };
+        write_json(&self.state_file(), &state)
+    }
+
     pub fn save(&self, state: &State) -> Result<()> {
         self.check_folders()?;
         let mut releases = state.programs.values().map(|installed| &installed.release);
@@ -312,11 +327,15 @@ impl Store {
         let size = |value: serde_json::Result<Vec<u8>>| {
             value.map(|text| text.len() as u64).map_err(|error| Error::UsbIo(error.into()))
         };
-        let total = size(serde_json::to_vec_pretty(state))?
-            + size(serde_json::to_vec_pretty(&State {
+        let alone = |installed: &Installed| {
+            size(serde_json::to_vec_pretty(&State {
                 programs: [(id.to_owned(), installed.clone())].into(),
                 ..State::default()
-            }))?;
+            }))
+        };
+        // The files that the replaced version leaves behind are listed twice.
+        let replaced = state.programs.get(id).map_or(Ok(0), alone)?;
+        let total = size(serde_json::to_vec_pretty(state))? + alone(installed)? + replaced;
         if total >= MAX_STATE_SIZE { Err(Error::RegistryFull) } else { Ok(()) }
     }
 

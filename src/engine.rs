@@ -16,7 +16,7 @@ use crate::{
     error::{Error, Result},
     feeds::{self, Feeds, Origin, Published},
     files,
-    folders::{self, MAX_DOWNLOADED_SIZE, Package, SourceErrors},
+    folders::{self, Files, Package, SourceErrors},
     hash::Sha256,
     http::HttpClient,
     local,
@@ -371,8 +371,8 @@ impl Engine {
                 check_ownership(&store, &state, id, &release, cancel)?;
                 None
             }
-            Layout::File | Layout::Folder => Some(Package::open(source, id, MAX_DOWNLOADED_SIZE)?),
-            Layout::Mirror => Some(Package::open(source, id, u64::MAX)?),
+            Layout::File | Layout::Folder => Some(Package::open_downloaded(source, id)?),
+            Layout::Mirror => Some(Package::open_packed(source, id)?),
         };
         let current = state.programs.get(id).map(|installed| &installed.release);
         let protected = current.filter(|_| local::is_local(id) && !replaces_changes);
@@ -443,7 +443,10 @@ impl Engine {
             }
         }
         let pending = Pending { id: id.to_owned(), installed: Installed { release, previous } };
-        if let Err(error) = store.check_size(&state, id, &pending.installed) {
+        let reserved = store
+            .check_size(&state, id, &pending.installed)
+            .and_then(|()| store.reserve_for(id, &state));
+        if let Err(error) = reserved {
             remove_partial(&partial);
             return Err(error);
         }
@@ -454,7 +457,7 @@ impl Engine {
                 .flatten()
                 .map(|release| release.sha256)
                 .collect();
-        if let Err(error) = replace(&store, &pending) {
+        if let Err(error) = replace(&store, &state, &pending) {
             if is_replaced_version_safe(&store, &state, id) {
                 discard(&store, &state, &pending);
             }
@@ -598,7 +601,7 @@ fn finish_interrupted(store: &Store, cancel: &AtomicBool) -> Result<State> {
         discard(store, &state, &pending);
         return Ok(state);
     }
-    match replace(store, &pending) {
+    match replace(store, &state, &pending) {
         Ok(()) => commit(store, state, pending),
         Err(_) if is_replaced_version_safe(store, &state, &pending.id) => {
             discard(store, &state, &pending);
@@ -616,11 +619,12 @@ fn is_replaced_version_safe(store: &Store, state: &State, id: &str) -> bool {
         .is_none_or(|installed| is_intact(store, &installed.release, &never).unwrap_or(false))
 }
 
-fn replace(store: &Store, pending: &Pending) -> Result<()> {
+fn replace(store: &Store, state: &State, pending: &Pending) -> Result<()> {
     let release = &pending.installed.release;
     let (partial, path) = (partial_path(store, release.sha256), store.resolve(&release.path));
     if release.is_folder() {
-        return folders::move_into(&partial, &path, release.contents());
+        let obstacles = obstacles(state, &pending.id, release);
+        return folders::move_into(&partial, &path, release.contents(), &obstacles);
     }
     rename_durably(&partial, &path)
         .map_err(|error| Error::replacing_file(error, release.path.to_string()))
@@ -632,8 +636,9 @@ fn commit(store: &Store, mut state: State, pending: Pending) -> Result<State> {
         Some(release) if release.is_folder() => {
             let current = state.files_in(&release.path);
             let contents = release.contents();
-            let is_leftover =
-                |path: &InnerPath| !contents.is_settings(path) && !current.contains(&path.key());
+            let is_leftover = |path: &InnerPath| {
+                !contents.is_settings(path) && !current.contains_key(&path.key())
+            };
             let files: BTreeSet<_> =
                 release.files.keys().filter(|path| is_leftover(path)).cloned().collect();
             let mut hashes = BTreeMap::new();
@@ -662,7 +667,7 @@ fn commit(store: &Store, mut state: State, pending: Pending) -> Result<State> {
     for FolderLeftovers { folder, mut files, mut hashes } in folder_leftovers {
         // A later version can bring back a file that could not be deleted before.
         let current = state.files_in(&folder);
-        files.retain(|path| !current.contains(&path.key()));
+        files.retain(|path| !current.contains_key(&path.key()));
         let files = folders::delete(&store.resolve(&folder), files, &hashes);
         if !files.is_empty() {
             hashes.retain(|path, _| files.contains(path));
@@ -718,6 +723,17 @@ fn destination(state: &State, id: &str, group: Group, file_name: &str) -> Result
         .ok_or_else(|| Error::ForeignFile(format!("{}/{file_name}", group.folder())))
 }
 
+/// The app only knows the content of every file in the programs that are a mirror.
+fn obstacles(state: &State, id: &str, release: &Release) -> Files {
+    let replaced = state.programs.get(id).map(|installed| &installed.release);
+    replaced
+        .filter(|replaced| {
+            replaced.layout == Layout::Mirror && replaced.path.is_same_file(&release.path)
+        })
+        .map(|replaced| folders::obstacles(&release.files, &replaced.files))
+        .unwrap_or_default()
+}
+
 fn owner_allows(state: &State, id: &str, path: &ToolPath) -> bool {
     state.owner_of(path).is_none_or(|owner| owner == id)
 }
@@ -736,7 +752,9 @@ fn check_ownership(
     }
     if release.is_folder() {
         let folder = store.resolve(path);
-        if let Some(inner) = folders::obstruction(&folder, &release.files)? {
+        if let Some(inner) =
+            folders::obstruction(&folder, &release.files, &obstacles(state, id, release), cancel)?
+        {
             let obstructed = format!("{path}/{inner}");
             return Err(Error::Obstructed(obstructed.trim_end_matches('/').to_owned()));
         }

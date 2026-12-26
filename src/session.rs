@@ -681,6 +681,12 @@ impl Session {
                         if let (Error::UsbRemoved, Some(job)) = (&error, &mut self.interrupted) {
                             job.programs.insert(id.clone());
                         }
+                        // It changed after the last check, and only this offers to replace it.
+                        if let (Error::ModifiedOnUsb(_), Some(found)) =
+                            (&error, self.found.as_mut().and_then(|found| found.get_mut(&id)))
+                        {
+                            found.intact = false;
+                        }
                         self.errors.insert(id, error.to_string());
                     }
                 }

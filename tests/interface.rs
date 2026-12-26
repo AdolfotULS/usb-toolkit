@@ -507,6 +507,11 @@ fn local_tools_work_offline_and_ask_before_replacing_changes() {
     assert_eq!(status_of(&session, &id), (Some(Status::Outdated), None));
 
     fs::write(&copied, "edited").unwrap();
+    session.update_all();
+    finish(&mut session);
+    let (status, error) = status_of(&session, &id);
+    assert_eq!(status, Some(Status::Modified), "it was edited after the last check");
+    assert!(error.is_some());
     session.inspect();
     finish(&mut session);
     assert_eq!(status_of(&session, &id).0, Some(Status::Modified));

@@ -2,7 +2,7 @@
 //! the user or the program adds to the folder is never touched.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
     os::windows::fs::MetadataExt,
@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// For packages that come from the internet.
-pub const MAX_DOWNLOADED_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_DOWNLOADED_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_FILES: usize = 20_000;
 /// Every file wastes part of its last cluster, which reaches 64 KB on large drives.
 const CLUSTER: u64 = 64 * 1024;
@@ -113,7 +113,17 @@ pub struct Package {
 }
 
 impl Package {
-    pub fn open(path: &Path, id: &str, max_size: u64) -> Result<Self> {
+    /// Without the single folder that some packages wrap everything in.
+    pub fn open_downloaded(path: &Path, id: &str) -> Result<Self> {
+        Self::open(path, id, common_root, MAX_DOWNLOADED_SIZE)
+    }
+
+    /// Written by `pack`, so every path is already the final one.
+    pub fn open_packed(path: &Path, id: &str) -> Result<Self> {
+        Self::open(path, id, |_| 0, u64::MAX)
+    }
+
+    fn open(path: &Path, id: &str, root: fn(&[&str]) -> usize, max_size: u64) -> Result<Self> {
         let file = File::open(path).map_err(Error::LocalIo)?;
         let mut archive = zip::ZipArchive::new(file).map_err(|error| invalid(id, error))?;
         let mut found = Vec::new();
@@ -127,7 +137,8 @@ impl Package {
                 found.push((index, name, entry.size()));
             }
         }
-        let root = common_root(found.iter().map(|(_, name, _)| name.as_str()));
+        let names: Vec<_> = found.iter().map(|(_, name, _)| name.as_str()).collect();
+        let root = root(&names);
         let entries = found
             .into_iter()
             .map(|(index, name, size)| {
@@ -238,11 +249,10 @@ impl Package {
     }
 }
 
-/// Length of the single top folder that some packages wrap everything in.
-fn common_root<'a>(mut names: impl Iterator<Item = &'a str>) -> usize {
-    let Some((root, _)) = names.next().and_then(|name| name.split_once('/')) else { return 0 };
-    let is_common = |name: &str| name.split_once('/').is_some_and(|(first, _)| first == root);
-    if is_safe_file_name(root) && names.all(is_common) { root.len() + 1 } else { 0 }
+fn common_root(names: &[&str]) -> usize {
+    let Some((root, _)) = names.first().and_then(|name| name.split_once('/')) else { return 0 };
+    let is_common = |name: &&str| name.split_once('/').is_some_and(|(first, _)| first == root);
+    if is_safe_file_name(root) && names.iter().all(is_common) { root.len() + 1 } else { 0 }
 }
 
 pub fn is_intact(folder: &Path, contents: Contents, cancel: &AtomicBool) -> Result<bool> {
@@ -271,42 +281,111 @@ pub fn can_finish(
     Ok(true)
 }
 
-/// What has to be moved away first: a file where a folder is needed, or the opposite. Renaming
-/// would fail halfway. The path is relative to `folder`, and empty when it is `folder` itself.
-pub fn obstruction(folder: &Path, files: &Files) -> Result<Option<String>> {
+/// The files of the replaced version that are where the new one has a folder, or the opposite.
+pub fn obstacles(files: &Files, replaced: &Files) -> Files {
+    let folders_of = |path: &InnerPath| {
+        let key = path.key();
+        key.match_indices('/').map(|(end, _)| key[..end].to_owned()).collect::<Vec<_>>()
+    };
+    let keys: HashSet<_> = files.keys().map(InnerPath::key).collect();
+    let folders: HashSet<_> = files.keys().flat_map(folders_of).collect();
+    let is_obstacle = |path: &InnerPath| {
+        folders.contains(&path.key()) || folders_of(path).iter().any(|folder| keys.contains(folder))
+    };
+    replaced
+        .iter()
+        .filter(|(path, _)| is_obstacle(path))
+        .map(|(path, hash)| (path.clone(), *hash))
+        .collect()
+}
+
+/// What the user has to move away first: a file where a folder is needed, or the opposite.
+/// Renaming would fail halfway. `move_into` deletes the `obstacles` that were not modified. The
+/// path is relative to `folder`, and empty when it is `folder` itself.
+pub fn obstruction(
+    folder: &Path,
+    files: &Files,
+    obstacles: &Files,
+    cancel: &AtomicBool,
+) -> Result<Option<String>> {
+    let obstacles: HashMap<_, _> =
+        obstacles.iter().map(|(path, hash)| (path.key(), *hash)).collect();
+    let key_of = |path: &Path| {
+        let inner = path.strip_prefix(folder).unwrap_or(path);
+        inner.to_string_lossy().replace('\\', "/").to_uppercase()
+    };
+    let is_obstacle = |path: &Path| match obstacles.get(&key_of(path)) {
+        Some(hash) => Ok(files::usable_hash(path, cancel)? == Some(*hash)),
+        None => Ok(false),
+    };
     let metadata = |path: &Path| match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Error::UsbIo(error)),
     };
     for parent in parents(folder, files.keys()) {
-        if metadata(&parent)?.is_some_and(|metadata| metadata.is_file()) {
+        if metadata(&parent)?.is_some_and(|metadata| metadata.is_file()) && !is_obstacle(&parent)? {
             let inner = parent.strip_prefix(folder).unwrap_or(&parent);
             return Ok(Some(inner.display().to_string().replace('\\', "/")));
         }
     }
     for path in files.keys() {
-        if metadata(&path.resolve(folder))?.is_some_and(|metadata| !metadata.is_file()) {
+        let target = path.resolve(folder);
+        let Some(metadata) = metadata(&target)?.filter(|metadata| !metadata.is_file()) else {
+            continue;
+        };
+        let inside = format!("{}/", path.key());
+        let had_files = obstacles.keys().any(|key| key.starts_with(&inside));
+        if !metadata.is_dir() || !had_files || !contains_only(&target, &is_obstacle)? {
             return Ok(Some(path.to_string()));
         }
     }
     Ok(None)
 }
 
+fn contains_only(folder: &Path, is_expected: &impl Fn(&Path) -> Result<bool>) -> Result<bool> {
+    for entry in fs::read_dir(folder).map_err(Error::UsbIo)? {
+        let entry = entry.map_err(Error::UsbIo)?;
+        let is_folder = entry.file_type().map_err(Error::UsbIo)?.is_dir();
+        let path = entry.path();
+        if !(if is_folder { contains_only(&path, is_expected)? } else { is_expected(&path)? }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Deletes a folder that has no files. Anything else makes it stay.
+fn delete_empty(folder: &Path) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            delete_empty(&entry.path());
+        }
+    }
+    let _ = fs::remove_dir(folder);
+}
+
 /// The first file that exists, is not one of `ours` and has other content.
 pub fn foreign_file(
     folder: &Path,
     contents: Contents,
-    ours: &HashSet<String>,
+    ours: &HashMap<String, Option<Sha256>>,
     cancel: &AtomicBool,
 ) -> Result<Option<InnerPath>> {
     check_links(folder, contents.files.keys())?;
     for (path, hash) in contents.checked() {
         let target = path.resolve(folder);
-        if !ours.contains(&path.key())
-            && exists(&target)?
-            && files::usable_hash(&target, cancel)? != Some(*hash)
-        {
+        let expected = match ours.get(&path.key()) {
+            Some(None) => continue,
+            Some(copied) => *copied,
+            None => None,
+        };
+        // `obstruction` already checked what the folders contain.
+        if !exists(&target)? || target.is_dir() {
+            continue;
+        }
+        let found = files::usable_hash(&target, cancel)?;
+        if found != Some(*hash) && (expected.is_none() || found != expected) {
             return Ok(Some(path.clone()));
         }
     }
@@ -342,12 +421,25 @@ pub fn edited_file(
 }
 
 /// Moves the files that are still in the partial copy, so it can be repeated after a failure.
-pub fn move_into(partial: &Path, folder: &Path, contents: Contents) -> Result<()> {
+pub fn move_into(
+    partial: &Path,
+    folder: &Path,
+    contents: Contents,
+    obstacles: &Files,
+) -> Result<()> {
     let files = contents.files;
     check_links(folder, files.keys())?;
-    for path in files.keys() {
+    for path in files.keys().chain(obstacles.keys()) {
         check_not_in_use(&path.resolve(folder))
             .map_err(|error| Error::replacing(error, folder, path))?;
+    }
+    if !obstacles.is_empty() {
+        delete(folder, obstacles.keys().cloned().collect(), obstacles);
+        files
+            .keys()
+            .map(|path| path.resolve(folder))
+            .filter(|path| path.is_dir())
+            .for_each(|path| delete_empty(&path));
     }
     // Settings go first: `is_intact` ignores them, so recovery would not notice one left behind.
     let (settings, others): (Vec<_>, Vec<_>) =
@@ -364,7 +456,12 @@ pub fn move_into(partial: &Path, folder: &Path, contents: Contents) -> Result<()
 }
 
 /// Takes back the files that `move_into` had already moved, except the ones in `ours`.
-pub fn undo_move(partial: &Path, folder: &Path, contents: Contents, ours: &HashSet<String>) {
+pub fn undo_move(
+    partial: &Path,
+    folder: &Path,
+    contents: Contents,
+    ours: &HashMap<String, Option<Sha256>>,
+) {
     let is_moved = |path: &InnerPath| exists(&path.resolve(partial)).is_ok_and(|exists| !exists);
     if !partial.is_dir() || check_links(folder, contents.files.keys()).is_err() {
         return;
@@ -372,7 +469,7 @@ pub fn undo_move(partial: &Path, folder: &Path, contents: Contents, ours: &HashS
     let never = AtomicBool::new(false);
     let moved: BTreeSet<_> = contents
         .checked()
-        .filter(|(path, _)| !ours.contains(&path.key()) && is_moved(path))
+        .filter(|(path, _)| !ours.contains_key(&path.key()) && is_moved(path))
         .filter(|(path, hash)| {
             files::usable_hash(&path.resolve(folder), &never)
                 .is_ok_and(|found| found == Some(**hash))
@@ -445,7 +542,7 @@ fn check_links<'a>(folder: &Path, files: impl Iterator<Item = &'a InnerPath>) ->
 /// Finding a program that is running before the first move avoids a mix of two versions.
 fn check_not_in_use(path: &Path) -> io::Result<()> {
     match OpenOptions::new().write(true).open(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        Err(error) if error.kind() != io::ErrorKind::NotFound && !path.is_dir() => Err(error),
         _ => Ok(()),
     }
 }
@@ -481,7 +578,7 @@ mod tests {
             writer.write_all(b"content").unwrap();
         }
         writer.finish().unwrap();
-        let package = Package::open(&path, "Some.App", MAX_DOWNLOADED_SIZE)?;
+        let package = Package::open_downloaded(&path, "Some.App")?;
         Ok(package.entries.iter().map(|entry| entry.path.to_string()).collect())
     }
 
