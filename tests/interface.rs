@@ -152,6 +152,7 @@ fn drive(root: &Path, serial: u32) -> Drive {
     }
 }
 
+#[track_caller]
 fn wait(session: &mut Session, condition: impl Fn(&Session) -> bool) {
     let start = Instant::now();
     while !condition(session) {
@@ -161,6 +162,7 @@ fn wait(session: &mut Session, condition: impl Fn(&Session) -> bool) {
     }
 }
 
+#[track_caller]
 fn finish(session: &mut Session) {
     assert!(session.is_busy());
     wait(session, |session| !session.is_busy());
