@@ -30,7 +30,10 @@ const MAX_INNER_PATH: usize = 140;
 const MAX_STATE_SIZE: u64 = 16 * 1024 * 1024;
 pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-/// Location of a program relative to `Tools`, always `<group>/<file name>`.
+/// The only folder of a group that contains programs, one for each branch.
+pub(crate) const RST_FOLDER: &str = "Intel RST";
+
+/// Location of a program relative to `Tools`: `<group>/<file name>`, or `Drivers/Intel RST/<name>`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ToolPath {
@@ -67,7 +70,10 @@ impl TryFrom<String> for ToolPath {
     fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
         text.split_once('/')
             .and_then(|(folder, name)| Some((Group::from_folder(folder)?, name)))
-            .filter(|(_, name)| is_safe_file_name(name))
+            .filter(|(group, name)| {
+                let inner = name.strip_prefix(RST_FOLDER).and_then(|name| name.strip_prefix('/'));
+                is_safe_file_name(inner.filter(|_| *group == Group::Drivers).unwrap_or(name))
+            })
             .map(|(group, name)| Self { group, file_name: name.to_owned() })
             .ok_or_else(|| format!("path not allowed: {text}"))
     }
@@ -268,7 +274,7 @@ impl Store {
     }
 
     pub fn resolve(&self, path: &ToolPath) -> PathBuf {
-        self.tools.join(path.group.folder()).join(&path.file_name)
+        self.tools.join(path.group.folder()).join(path.file_name.replace('/', "\\"))
     }
 
     pub(crate) fn system_folder(&self) -> PathBuf {
@@ -364,7 +370,8 @@ impl Store {
     /// A junction inside `Tools` would redirect writes and deletions outside of it.
     pub(crate) fn check_folders(&self) -> Result<()> {
         let groups = Group::ALL.map(|group| self.tools.join(group.folder()));
-        for folder in [self.tools.clone(), self.system_folder()].into_iter().chain(groups) {
+        let rst = self.tools.join(Group::Drivers.folder()).join(RST_FOLDER);
+        for folder in [self.tools.clone(), self.system_folder(), rst].into_iter().chain(groups) {
             match fs::symlink_metadata(&folder) {
                 Ok(metadata) if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
                     return Err(Error::LinkedFolder(folder.display().to_string()));
@@ -508,6 +515,10 @@ mod tests {
             valid.replace("Essentials/app.exe", "C:/app.exe"),
             valid.replace("Essentials/app.exe", ".toolkit/state.json"),
             valid.replace("Essentials/old.exe", "Essentials/nul"),
+            valid.replace("Essentials/app.exe", "Essentials/Intel RST/20"),
+            valid.replace("Essentials/app.exe", "Drivers/Intel RST/../20"),
+            valid.replace("Essentials/app.exe", "Drivers/Intel RST/20/a.sys"),
+            valid.replace("Essentials/app.exe", "Drivers/Other/20"),
             valid.replace("Some.App", "..\\\\evil"),
             valid.replace("1.0", "../1"),
         ] {

@@ -4,9 +4,12 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
 };
 
 use sha2::Digest;
+use tempfile::TempPath;
 
 use crate::{
     error::{Error, Result},
@@ -24,6 +27,30 @@ const BLOCK: usize = 1024 * 1024;
 struct AlignedBlock([u8; BLOCK]);
 
 pub type Progress<'a> = &'a mut dyn FnMut(u64);
+
+/// Replaces a file of this PC. Another program, like an antivirus, can be reading it for a moment.
+pub(crate) fn persist(mut temporary: TempPath, path: &Path) -> io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const ATTEMPTS: u32 = 40;
+    const PAUSE: Duration = Duration::from_millis(50);
+    for _ in 1..ATTEMPTS {
+        match temporary.persist(path) {
+            Ok(()) => return Ok(()),
+            Err(failure)
+                if matches!(
+                    failure.error.raw_os_error(),
+                    Some(ACCESS_DENIED | SHARING_VIOLATION)
+                ) =>
+            {
+                temporary = failure.path;
+                thread::sleep(PAUSE);
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    }
+    temporary.persist(path).map_err(|failure| failure.error)
+}
 
 /// Skips the system cache, so a copy is checked against what the drive really stored.
 pub fn hash_from_disk(

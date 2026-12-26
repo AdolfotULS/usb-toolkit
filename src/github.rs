@@ -19,6 +19,7 @@ use url::Url;
 
 use crate::{
     error::{Error, Result},
+    files,
     hash::Sha256,
     http::HttpClient,
     names::{is_safe_file_name, is_valid_version, own_id},
@@ -268,8 +269,7 @@ fn save(file: &Path, saved: &Saved) -> std::io::Result<()> {
     fs::create_dir_all(folder)?;
     let mut temporary = NamedTempFile::new_in(folder)?;
     temporary.write_all(&serde_json::to_vec_pretty(saved)?)?;
-    temporary.persist(file)?;
-    Ok(())
+    files::persist(temporary.into_temp_path(), file)
 }
 
 fn query(

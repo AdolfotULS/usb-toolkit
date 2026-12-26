@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, PoisonError, atomic::AtomicBool},
 };
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use crate::{
     local,
     manifest::{Wanted, fetch_installer},
     mirrors::{self, Mirror, Source},
-    names::is_safe_file_name,
+    rst::{self, Branch},
     starter::Group,
     state::{
         FolderLeftovers, InnerPath, Installed, Layout, Release, State, Store, ToolPath, read_json,
@@ -61,6 +61,8 @@ pub enum Status {
     Modified,
     /// Installed, but no catalog says which version is the latest.
     Unknown,
+    /// The last version that the user imported. The app cannot know whether there is a newer one.
+    Imported,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,11 +186,20 @@ pub struct Engine {
     cache: Cache,
     mirrors: Vec<Mirror>,
     feeds: Feeds,
+    /// The last import of every Intel RST branch.
+    imported: Mutex<BTreeMap<String, Sha256>>,
 }
 
 impl Engine {
     pub fn new(http: HttpClient, manifests: Url, cache: Cache) -> Self {
-        Self { http, manifests, cache, mirrors: mirrors::known(), feeds: Feeds::default() }
+        Self {
+            http,
+            manifests,
+            cache,
+            mirrors: mirrors::known(),
+            feeds: Feeds::default(),
+            imported: Mutex::default(),
+        }
     }
 
     #[doc(hidden)]
@@ -334,6 +345,50 @@ impl Engine {
         let placed =
             self.place(target, id, release, &packed.path, replaces_changes, report, cancel);
         target.explain(placed)
+    }
+
+    pub fn install_branch(
+        &self,
+        target: &Target,
+        branch: &Branch,
+        report: Report,
+        cancel: &AtomicBool,
+    ) -> Result<Found> {
+        target.check_connected()?;
+        let id = &rst::id_of(branch.major);
+        let state = target.explain(load_recovered(&target.store(), cancel))?;
+        if let Some(installed) = state.programs.get(id)
+            && version::compare(&installed.release.version, &branch.version).is_gt()
+        {
+            let installed = installed.release.version.clone();
+            return Err(Error::NewerOnUsb { installed, imported: branch.version.clone() });
+        }
+        let source = self.cache.find(id, branch.sha256, cancel)?;
+        let source = source.ok_or_else(|| Error::ImportNotCached(branch.version.clone()))?;
+        let release = Release {
+            version: branch.version.clone(),
+            path: rst::path_of(branch.major),
+            sha256: branch.sha256,
+            files: BTreeMap::new(),
+            layout: Layout::Mirror,
+        };
+        target.explain(self.place(target, id, release, &source, false, report, cancel))
+    }
+
+    /// Keeps the imported package even when no drive uses it, because it cannot be downloaded again.
+    pub fn protect(&self, branch: &Branch) {
+        let mut imported = self.imported.lock().unwrap_or_else(PoisonError::into_inner);
+        imported.insert(rst::id_of(branch.major), branch.sha256);
+    }
+
+    fn prune(&self, id: &str, mut in_use: Vec<Sha256>) {
+        let imported = self.imported.lock().unwrap_or_else(PoisonError::into_inner);
+        in_use.extend(imported.get(id));
+        self.cache.prune(id, &in_use);
+    }
+
+    pub fn cache(&self) -> &Cache {
+        &self.cache
     }
 
     fn download(
@@ -510,7 +565,7 @@ impl Engine {
         }
         let installed = pending.installed.clone();
         commit(&store, state, pending)?;
-        self.cache.prune(id, &hashes);
+        self.prune(id, hashes);
         let can_roll_back = self.can_roll_back(id, &installed);
         Ok(Found { installed, intact: true, can_roll_back })
     }
@@ -765,8 +820,7 @@ fn destination(state: &State, id: &str, group: Group, file_name: &str) -> Result
     };
     [file_name.to_owned(), with_id]
         .into_iter()
-        .filter(|name| is_safe_file_name(name))
-        .map(|file_name| ToolPath { group, file_name })
+        .filter_map(|name| ToolPath::try_from(format!("{}/{name}", group.folder())).ok())
         .find(|path| owner_allows(state, id, path))
         .ok_or_else(|| Error::ForeignFile(format!("{}/{file_name}", group.folder())))
 }
@@ -797,6 +851,12 @@ fn check_ownership(
     let foreign = || Err(Error::ForeignFile(path.to_string()));
     if !owner_allows(state, id, path) {
         return foreign();
+    }
+    if let Some((parent, _)) = path.file_name.split_once('/') {
+        let is_file = store.resolve(path).parent().is_some_and(Path::is_file);
+        if is_file {
+            return Err(Error::Obstructed(format!("{}/{parent}", path.group.folder())));
+        }
     }
     if release.is_folder() {
         let folder = store.resolve(path);

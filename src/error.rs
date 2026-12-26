@@ -150,6 +150,38 @@ pub enum Error {
         "GitHub does not publish the SHA256 of {0}, so it cannot be checked and will not be installed. Choose another file or wait for a newer release."
     )]
     NoDigest(String),
+    #[error(
+        "{path} does not have a valid signature: {detail}. It was not opened. Download it again from the Intel page."
+    )]
+    InvalidSignature { path: String, detail: String },
+    #[error(
+        "{path} is signed by {signer}, not by Intel, so it was not opened. Download SetupRST.exe from the Intel page."
+    )]
+    OtherSigner { path: String, signer: String },
+    #[error("{path} cannot be used: {detail}. Download SetupRST.exe again from the Intel page.")]
+    InvalidSetup { path: String, detail: String },
+    #[error(
+        "Windows did not get the administrator permission that the Intel setup needs to extract its drivers, so nothing was changed. Import the file again and accept it."
+    )]
+    PermissionRefused,
+    #[error("The Intel setup could not extract its drivers: {0}. Nothing was changed; try again.")]
+    SetupFailed(String),
+    #[error(
+        "The Intel setup did not extract complete drivers: {0}. Nothing was changed. Try again or download another version."
+    )]
+    InvalidDrivers(String),
+    #[error(
+        "Version {version} was not imported because this PC already has {imported}, which is newer, for the same branch."
+    )]
+    OlderSetup { version: String, imported: String },
+    #[error(
+        "The USB drive has Intel RST {installed}, which is newer than the {imported} imported on this PC, so it was not replaced. Import the SetupRST.exe of {installed} or a newer one."
+    )]
+    NewerOnUsb { installed: String, imported: String },
+    #[error(
+        "The Intel RST drivers for {0} are no longer saved on this PC. Import its SetupRST.exe again."
+    )]
+    ImportNotCached(String),
     #[error("{0} is not in the program index. Refresh the index or unselect the program.")]
     NotInIndex(String),
     #[error(
@@ -169,6 +201,17 @@ pub enum Error {
 }
 
 impl Error {
+    /// Names the file that the user knows instead of a copy of it.
+    pub(crate) fn about(self, original: &Path) -> Self {
+        let path = original.display().to_string();
+        match self {
+            Self::InvalidSignature { detail, .. } => Self::InvalidSignature { path, detail },
+            Self::OtherSigner { signer, .. } => Self::OtherSigner { path, signer },
+            Self::InvalidSetup { detail, .. } => Self::InvalidSetup { path, detail },
+            error => error,
+        }
+    }
+
     pub(crate) fn replacing(error: io::Error, folder: &Path, file: impl Display) -> Self {
         let name = folder.file_name().unwrap_or_default().to_string_lossy();
         Self::replacing_file(error, format!("{name}/{file}"))
