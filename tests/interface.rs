@@ -16,6 +16,7 @@ use usb_toolkit::{
     app::App,
     drives::Drive,
     engine::Status,
+    error::Error,
     feeds::{Feeds, ORIGINS},
     github::Repository,
     hash::Sha256,
@@ -775,6 +776,84 @@ fn the_window_adds_a_repository() {
     window.step();
     wait_for_label(&mut window, REPOSITORY);
     wait_for_label(&mut window, "File");
+}
+
+fn write_rst_driver(folder: &Path, version: &str) {
+    let inf = format!(
+        "[Version]\nClassGuid={{4D36E97B-E325-11CE-BFC1-08002BE10318}}\nCatalogFile=a.cat\n\
+         DriverVer=06/01/2024,{version}\n[Manufacturer]\nx=x,NTamd64\n[SourceDisksFiles]\na.sys=1\n"
+    );
+    fs::create_dir_all(folder).unwrap();
+    for (name, content) in [("iaStorVD.inf", inf.as_str()), ("a.cat", "cat"), ("a.sys", version)] {
+        fs::write(folder.join(name), content).unwrap();
+    }
+}
+
+#[test]
+fn the_window_imports_intel_drivers_only_after_asking() {
+    let bench = Bench::new();
+    let folder = tempfile::tempdir().unwrap();
+    let setups: Vec<_> = ["19.5.7.1058", "20.2.1.1016", "bad"]
+        .into_iter()
+        .map(|version| {
+            let path = folder.path().join(format!("{version}.exe"));
+            fs::write(&path, version).unwrap();
+            path
+        })
+        .collect();
+    let runs = Arc::new(Mutex::new(0));
+    let counter = runs.clone();
+    let mut sources = bench.sources();
+    sources.picker = Arc::new(move |_| setups.clone());
+    sources.rst = rst::Tools {
+        inspect: Arc::new(|_, path| match fs::read_to_string(path).unwrap().as_str() {
+            "bad" => Err(Error::OtherSigner { path: "bad.exe".into(), signer: "Other".into() }),
+            version => Ok(version.to_owned()),
+        }),
+        extract: Arc::new(move |setup, folder, _| {
+            *counter.lock().unwrap() += 1;
+            write_rst_driver(folder, &fs::read_to_string(setup).unwrap());
+            Ok(0)
+        }),
+    };
+    bench.drives.lock().unwrap().clear();
+    let mut window = window(Session::start(bench.pc.path(), sources, Arc::new(|| {})));
+    window.step();
+    window.get_by_label("Import SetupRST.exe…").click();
+    window.step();
+    wait_for_label(&mut window, "Extract drivers");
+    assert!(window.query_by_label_contains("administrator permission").is_some());
+    assert!(window.query_by_label_contains("signed by Other").is_some());
+    assert_eq!(*runs.lock().unwrap(), 0, "it only asks");
+    window.get_by_label("Extract drivers").click();
+    window.step();
+    wait_for_label(&mut window, "Intel RST 20.x");
+    wait_for_label(&mut window, "Intel RST 19.x");
+    assert_eq!(*runs.lock().unwrap(), 2);
+    drop(window);
+
+    let (id, usb) = (rst::id_of(20), bench.usb.path().join("Tools/Drivers/Intel RST/20"));
+    wait_for_selection(&bench, &id);
+    bench.drives.lock().unwrap().push(drive(bench.usb.path(), 1));
+    let mut session = bench.open_ready();
+    for program in PROGRAMS {
+        session.set_selected(program.id, false);
+    }
+    assert_eq!(session.programs_to_apply().len(), 2);
+    session.apply();
+    finish(&mut session);
+    assert_eq!(status_of(&session, &id), (Some(Status::Imported), None), "never up to date");
+    assert!(session.programs_to_update().is_empty());
+    assert_eq!(fs::read_to_string(usb.join("VMD/a.sys")).unwrap(), "20.2.1.1016");
+    let missing: Vec<_> = session.missing_branches().map(|(major, _)| major).collect();
+    assert_eq!(missing, [17, 18, 21]);
+    fs::remove_dir_all(bench.pc.path().join("cache")).unwrap();
+    fs::remove_file(usb.join("VMD/a.sys")).unwrap();
+    session.inspect();
+    finish(&mut session);
+    session.apply();
+    finish(&mut session);
+    assert!(status_of(&session, &id).1.unwrap().contains("Import its SetupRST.exe again"));
 }
 
 fn window(session: Session) -> Harness<'static, App> {
