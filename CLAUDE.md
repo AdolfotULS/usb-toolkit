@@ -5,6 +5,7 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 ## Structure
 
 - `http`, `index`, `manifest`, `version`: read the winget index and choose an installer.
+- `feeds`: programs that winget does not describe (portable versions and AMD), read from Scoop and Chocolatey.
 - `drives`: finds USB volumes by bus. All Win32 calls live here.
 - `state`: `state.json`, validated paths and durable writes. `files`: copies and uncached hashes. `cache`: installers kept on the PC.
 - `engine`: installs, rolls back and recovers. `session`: background jobs and what the window shows. `app`: only draws.
@@ -18,7 +19,9 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - After an interruption the app offers “Resume” but never continues by itself. An interrupted restore is not resumed, because resuming would install the latest version.
 - “Apply selection” does not update outdated programs, so it does not undo a rollback.
 - The HTTP client identifies itself as `usb-toolkit`. Do not imitate other clients to avoid a vendor's block.
-- `mirrors` lists other sources for files a vendor does not deliver. The vendor is tried first and the SHA256 always comes from the winget manifest, never from the mirror.
+- `mirrors` lists other sources for files a vendor does not deliver. The vendor is tried first and the SHA256 always comes from the package catalog (winget, Scoop or Chocolatey), never from the mirror.
+- A portable version is a separate program with its own ID, so it has its own state, cache and rollback, and can be next to the installer. ZIP files are copied, never extracted.
+- Chocolatey scripts are only read as text, never run.
 
 ## Conventions
 

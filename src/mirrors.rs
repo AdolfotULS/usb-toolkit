@@ -8,7 +8,7 @@ use crate::{
 
 pub struct Source {
     pub url: Url,
-    /// Always the one in the winget manifest, never one given by a mirror.
+    /// Always the one in the package catalog, never one given by a mirror.
     pub sha256: Sha256,
     /// The file inside the downloaded ZIP package, when the source does not serve it directly.
     pub entry: Option<String>,
@@ -44,6 +44,12 @@ pub fn known() -> Vec<Mirror> {
         Mirror {
             id: "TechPowerUp.NVCleanstall".into(),
             url: "https://sourceforge.net/projects/nvcleanstall/files/{file}/download".into(),
+            entry: None,
+        },
+        Mirror {
+            id: "AMD.AdrenalinEdition".into(),
+            url: "https://github.com/nunodxxd/AMD-Software-Adrenalin/releases/download/{version}/{file}"
+                .into(),
             entry: None,
         },
     ]

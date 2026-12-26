@@ -1,6 +1,6 @@
 # usb-toolkit
 
-Aplicación de escritorio para Windows que llena y actualiza pendrives de mantenimiento. Eliges un USB, marcas programas y la app los descarga desde el fabricante, verifica su SHA256 y los copia sin ejecutarlos ni extraerlos.
+Aplicación de escritorio para Windows que llena y actualiza pendrives de mantenimiento. Eliges un USB, marcas programas y la app los descarga del fabricante, verifica su SHA256 y los copia sin ejecutarlos ni extraerlos.
 
 No necesita servidor, cuenta ni permisos de administrador. Consulta por sí misma el índice público de winget para saber cuál es la última versión de cada programa. La interfaz está en inglés.
 
@@ -11,11 +11,24 @@ No necesita servidor, cuenta ni permisos de administrador. Consulta por sí mism
 3. Pulsa **Apply selection** para copiar los que faltan y reparar los modificados.
 4. Pulsa **Update all** para actualizar los programas desactualizados del USB.
 
+### Versiones portables
+
+Los programas con versión portable tienen una segunda casilla, por ejemplo **CPU-Z (portable)**. Puedes llevar el instalador, la portable o ambos. Empiezan desmarcadas.
+
+| Programa | Portable |
+| --- | --- |
+| CPU-Z, HWiNFO, SumatraPDF, VLC | ZIP: extráelo y ejecuta el programa sin instalarlo |
+| Display Driver Uninstaller | EXE que se extrae a una carpeta |
+| GPU-Z, NVCleanstall | El archivo normal ya se puede ejecutar sin instalar |
+
+La app copia el ZIP tal como lo publica el fabricante; no lo extrae.
+
 | Estado | Significado |
 | --- | --- |
 | Not installed | No está en el USB |
 | Up to date | Coincide con la última versión del índice |
 | Outdated | Hay una versión más nueva |
+| Unknown | El archivo está intacto, pero no se sabe cuál es la última versión; actualiza el índice |
 | Modified | El archivo falta, no se puede leer o cambió desde que se copió |
 | Error | La última operación falló; debajo se explica por qué y qué hacer |
 
@@ -35,9 +48,23 @@ La app no toca nada fuera de `Tools\` ni archivos que no figuren en su registro.
 
 La caché conserva hasta tres versiones por programa. Se puede borrar con la app cerrada, pero entonces no se podrá volver a las versiones anteriores.
 
+## De dónde salen los datos
+
+La versión y el SHA256 vienen siempre de un catálogo público, nunca del servidor que entrega el archivo:
+
+| Programas | Catálogo |
+| --- | --- |
+| La mayoría, y las portables de SumatraPDF y VLC | winget |
+| Portables de CPU-Z, HWiNFO y Display Driver Uninstaller | Scoop (Extras) |
+| AMD Adrenalin | Chocolatey |
+
+La dirección de descarga también la indica el catálogo. Suele ser la del fabricante; HWiNFO, por ejemplo, se descarga de `sac.sk`.
+
 ## Límites
 
 - Algunos fabricantes bloquean las descargas automáticas. TechPowerUp responde con un error 404 a esta app, así que GPU-Z se obtiene del paquete de Chocolatey y NVCleanstall de SourceForge. No son fuentes oficiales: solo se acepta el archivo si su SHA256 es el que publica winget para el del fabricante. Pueden tardar en publicar una versión nueva; mientras tanto se conserva la que ya está en el USB.
+- AMD tampoco permite la descarga directa. El instalador de Adrenalin se obtiene de una copia no oficial en GitHub y solo se acepta si su SHA256 es el que publica Chocolatey. Ocupa unos 1,7 GB por versión, también en la caché del PC, y es el paquete para Windows 11.
+- CrystalDiskInfo no tiene casilla portable porque ningún catálogo consultado publica su SHA256.
 - El índice y los manifiestos los mantiene la comunidad de winget y pueden atrasarse. Si el archivo del fabricante ya cambió, el SHA256 no coincide y no se instala.
 - Se elige el instalador de 64 bits en inglés; si no existe, el neutro. Solo se usa otro idioma cuando el fabricante no ofrece ninguno de los dos. Un programa ya copiado en otro idioma cambia a inglés cuando sale su próxima versión.
 - FAT32 no admite archivos de más de 4 GB. Usa exFAT o NTFS si los necesitas.
@@ -66,7 +93,7 @@ cargo test
 cargo build --release
 ```
 
-La prueba de red valida el índice y los manifiestos de todos los programas iniciales:
+Las pruebas de red validan los catálogos de todos los programas iniciales y las fuentes alternativas, salvo la descarga completa de AMD:
 
 ```powershell
 cargo test --test network -- --ignored
@@ -74,7 +101,7 @@ cargo test --test network -- --ignored
 
 ## Próximas etapas
 
-- **Etapa 2:** AMD Adrenalin, importación asistida de Intel RST, carpeta local y herramientas propias publicadas en Releases.
+- **Etapa 2:** importación asistida de Intel RST, carpeta local y herramientas propias publicadas en Releases.
 - **Etapa 3:** autoactualización de la app y actualización opcional de Ventoy.
 
 ## Licencia

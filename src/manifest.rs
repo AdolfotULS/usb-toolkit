@@ -17,6 +17,12 @@ pub(crate) const PATH_SEGMENT: &AsciiSet =
 const INSTALLER_EXTENSIONS: [&str; 7] =
     ["exe", "msi", "zip", "msix", "msixbundle", "appx", "appxbundle"];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    Installer,
+    Portable,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installer {
     pub url: Url,
@@ -29,6 +35,7 @@ pub struct Installer {
 struct Manifest {
     package_identifier: String,
     installer_type: Option<String>,
+    nested_installer_type: Option<String>,
     installer_locale: Option<String>,
     installers: Vec<ManifestInstaller>,
 }
@@ -38,6 +45,7 @@ struct Manifest {
 struct ManifestInstaller {
     architecture: String,
     installer_type: Option<String>,
+    nested_installer_type: Option<String>,
     installer_locale: Option<String>,
     installer_url: Option<String>,
     installer_sha256: Option<String>,
@@ -48,9 +56,10 @@ pub fn fetch_installer(
     base: &Url,
     id: &str,
     version: &str,
+    wanted: Wanted,
 ) -> Result<Installer> {
     let text = http.get_text(&manifest_url(base, id, version)?, MAX_MANIFEST_SIZE)?;
-    choose_installer(&text, id, version)
+    choose_installer(&text, id, version, wanted)
 }
 
 pub fn manifest_url(base: &Url, id: &str, version: &str) -> Result<Url> {
@@ -62,7 +71,7 @@ pub fn manifest_url(base: &Url, id: &str, version: &str) -> Result<Url> {
     base.join(&path).map_err(|error| invalid(id, error))
 }
 
-pub fn choose_installer(yaml: &str, id: &str, version: &str) -> Result<Installer> {
+pub fn choose_installer(yaml: &str, id: &str, version: &str, wanted: Wanted) -> Result<Installer> {
     let manifest: Manifest = serde_saphyr::from_str(yaml).map_err(|error| invalid(id, error))?;
     if !manifest.package_identifier.eq_ignore_ascii_case(id) {
         return Err(invalid(id, "it describes another program"));
@@ -73,6 +82,13 @@ pub fn choose_installer(yaml: &str, id: &str, version: &str) -> Result<Installer
         .filter_map(|installer| {
             let kind = installer.installer_type.as_ref().or(manifest.installer_type.as_ref());
             let kind = kind.map(|kind| kind.to_lowercase()).unwrap_or_default();
+            let nested = installer.nested_installer_type.as_ref();
+            let nested = nested.or(manifest.nested_installer_type.as_ref());
+            let is_portable = kind == "portable"
+                || nested.is_some_and(|nested| nested.eq_ignore_ascii_case("portable"));
+            if wanted == Wanted::Portable && !is_portable {
+                return None;
+            }
             let locale = installer.installer_locale.as_ref().or(manifest.installer_locale.as_ref());
             let language = language_rank(locale.map(String::as_str));
             let rank = (
@@ -130,7 +146,7 @@ fn kind_rank(kind: &str) -> Option<u8> {
 }
 
 /// Some hosts append a segment after the file, like SourceForge with `setup.exe/download`.
-fn file_name(url: &Url, kind: &str, id: &str, version: &str) -> Option<String> {
+pub(crate) fn file_name(url: &Url, kind: &str, id: &str, version: &str) -> Option<String> {
     let from_url = url.path_segments()?.rev().find_map(|segment| {
         let name = percent_decode_str(segment).decode_utf8().ok()?.into_owned();
         let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
@@ -195,7 +211,7 @@ mod tests {
         let installers: Vec<_> = installers.iter().map(|fields| flat(fields)).collect();
         let installers: Vec<_> = installers.iter().map(String::as_str).collect();
         let yaml = manifest(header, &installers);
-        choose_installer(&yaml, "Some.App", "8.70").unwrap().file_name
+        choose_installer(&yaml, "Some.App", "8.70", Wanted::Installer).unwrap().file_name
     }
 
     #[test]
@@ -219,7 +235,24 @@ mod tests {
         );
         assert_eq!(name, "2.exe");
         let only_arm = manifest(EXE, &["Architecture: arm64"]);
-        let error = choose_installer(&only_arm, "Some.App", "1").unwrap_err();
+        let error = choose_installer(&only_arm, "Some.App", "1", Wanted::Installer).unwrap_err();
+        assert!(matches!(error, Error::NoCompatibleInstaller(_)));
+    }
+
+    #[test]
+    fn finds_the_portable_file_only_when_asked() {
+        let entries = [
+            "Architecture: x64\n  InstallerType: nullsoft",
+            "Architecture: x86\n  InstallerType: zip\n  NestedInstallerType: portable",
+            "Architecture: x64\n  InstallerType: zip\n  NestedInstallerType: portable",
+        ];
+        let choose = |entries: &[&str], wanted| {
+            choose_installer(&manifest("", entries), "Some.App", "1", wanted)
+                .map(|installer| installer.file_name)
+        };
+        assert_eq!(choose(&entries, Wanted::Installer).unwrap(), "0.exe");
+        assert_eq!(choose(&entries, Wanted::Portable).unwrap(), "2.exe");
+        let error = choose(&entries[..1], Wanted::Portable).unwrap_err();
         assert!(matches!(error, Error::NoCompatibleInstaller(_)));
     }
 
@@ -232,7 +265,7 @@ mod tests {
             valid.replace("Some.App", "Another.App"),
             "- not a manifest".to_owned(),
         ] {
-            let error = choose_installer(&broken, "Some.App", "1").unwrap_err();
+            let error = choose_installer(&broken, "Some.App", "1", Wanted::Installer).unwrap_err();
             assert!(matches!(error, Error::InvalidManifest { .. }), "{error}");
         }
     }

@@ -135,7 +135,7 @@ fn show_index(session: &mut Session, ui: &mut Ui) {
     });
     if let Some(error) = session.index_error() {
         let suffix = if session.catalog().is_some() { " The last saved one is used." } else { "" };
-        show_error(&format!("The index was not refreshed. {error}{suffix}"), ui);
+        show_error(&format!("The index was not fully refreshed. {error}{suffix}"), ui);
     }
 }
 
@@ -332,6 +332,11 @@ fn show_status(row: &Row, ui: &mut Ui) {
         (_, Some(Status::NotInstalled)) => _ = ui.label("Not installed"),
         (_, Some(Status::UpToDate)) => _ = ui.colored_label(good, "Up to date"),
         (_, Some(Status::Outdated)) => _ = ui.colored_label(warning, "Outdated"),
+        (_, Some(Status::Unknown)) => {
+            ui.label("Unknown").on_hover_text(
+                "The file is intact, but the latest version is not known. Refresh the index.",
+            );
+        }
         (_, Some(Status::Modified)) => {
             ui.colored_label(error, "Modified").on_hover_text(
                 "The file is missing, unreadable or not the one that was copied. “Apply selection” replaces it.",

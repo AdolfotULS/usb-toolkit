@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
@@ -13,8 +13,10 @@ use url::Url;
 
 use crate::{
     error::{Error, Result},
+    feeds::{Feeds, ORIGINS, Origin},
     http::HttpClient,
     names::{is_valid_package_id, is_valid_version},
+    starter::PROGRAMS,
 };
 
 pub const INDEX_URL: &str = "https://cdn.winget.microsoft.com/cache/source2.msix";
@@ -52,7 +54,39 @@ impl IndexStore {
             return Err(Error::MissingIndex);
         }
         let checked_at = fs::metadata(self.etag()).and_then(|metadata| metadata.modified()).ok();
-        Catalog::read(&database, checked_at)
+        Ok(Catalog::read(&database, checked_at)?.with_other_origins(&self.feed_versions()))
+    }
+
+    /// Updates the programs that winget does not describe. One that fails keeps its last version.
+    pub fn refresh_feeds(&self, http: &HttpClient, feeds: &Feeds) -> Result<()> {
+        let mut versions = self.feed_versions();
+        let mut result = Ok(());
+        for (id, _) in ORIGINS {
+            match feeds.fetch(http, id) {
+                Some(Ok(published)) => _ = versions.insert(id.to_owned(), published.version),
+                Some(Err(error)) => result = result.and(Err(error)),
+                None => {}
+            }
+        }
+        let content =
+            serde_json::to_vec_pretty(&versions).map_err(|error| Error::LocalIo(error.into()))?;
+        let mut file = NamedTempFile::new_in(&self.folder).map_err(Error::LocalIo)?;
+        file.write_all(&content).map_err(Error::LocalIo)?;
+        file.persist(self.feeds_file()).map_err(|error| Error::LocalIo(error.error))?;
+        result
+    }
+
+    /// Losing these versions is harmless: the next refresh writes them again.
+    fn feed_versions(&self) -> BTreeMap<String, String> {
+        let saved = fs::read(self.feeds_file()).unwrap_or_default();
+        let mut versions: BTreeMap<String, String> =
+            serde_json::from_slice(&saved).unwrap_or_default();
+        versions.retain(|_, version| is_valid_version(version));
+        versions
+    }
+
+    fn feeds_file(&self) -> PathBuf {
+        self.folder.join("feeds.json")
     }
 
     pub fn refresh(&self, http: &HttpClient, url: &Url) -> Result<Catalog> {
@@ -109,6 +143,27 @@ impl Catalog {
             .map(|(position, package)| (package.id.to_lowercase(), position))
             .collect();
         Self { packages, positions, checked_at }
+    }
+
+    fn with_other_origins(mut self, versions: &BTreeMap<String, String>) -> Self {
+        for (id, origin) in ORIGINS {
+            let version = match origin {
+                Origin::WingetPortable(base) => self.find(base).map(|package| &package.version),
+                _ => versions.get(id),
+            };
+            let program = PROGRAMS.iter().find(|program| program.id == id);
+            if let (Some(version), Some(program)) = (version.cloned(), program) {
+                let search_text = format!("{id}\n{}\n", program.name).to_lowercase();
+                self.positions.insert(id.to_lowercase(), self.packages.len());
+                self.packages.push(Package {
+                    id: id.to_owned(),
+                    name: program.name.to_owned(),
+                    version,
+                    search_text,
+                });
+            }
+        }
+        self
     }
 
     pub fn find(&self, id: &str) -> Option<&Package> {

@@ -60,6 +60,7 @@ impl Cache {
         let mut temporary = self.temporary(id)?;
         let download = http.get(&source.url)?;
         let length = download.length;
+        let web_page = download.is_web_page.then(|| download.host.clone());
         if let Some(needed) = length {
             if source.entry.is_none() {
                 check_size(needed)?;
@@ -73,6 +74,9 @@ impl Cache {
             hash = files::hash_from_disk(temporary.path(), cancel, &mut |_| {}, Error::LocalIo)?;
         }
         if hash != source.sha256 {
+            if let Some(host) = web_page {
+                return Err(Error::WebPage { host });
+            }
             return Err(Error::HashMismatch(id.to_owned()));
         }
         self.keep(id, hash, temporary)

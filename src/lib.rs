@@ -3,6 +3,7 @@ pub mod cache;
 pub mod drives;
 pub mod engine;
 pub mod error;
+pub mod feeds;
 pub mod files;
 pub mod hash;
 pub mod http;

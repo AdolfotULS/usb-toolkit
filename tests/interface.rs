@@ -10,12 +10,13 @@ use std::{
 
 use egui_kittest::{Harness, kittest::Queryable};
 use sha2::Digest;
-use support::{Reply, Server, index_package};
+use support::{Reply, Server, index_package, zip_entries};
 use tempfile::TempDir;
 use usb_toolkit::{
     app::App,
     drives::Drive,
     engine::Status,
+    feeds::{Feeds, ORIGINS},
     hash::Sha256,
     http::HttpClient,
     session::{Session, Sources},
@@ -41,15 +42,48 @@ impl Bench {
         let drives = Arc::new(Mutex::new(vec![drive(usb.path(), 1)]));
         let bench = Self { server: Server::start(), pc: tempfile::tempdir().unwrap(), usb, drives };
         bench.publish("1.0");
+        for name in ["cpu-z", "hwinfo", "ddu"] {
+            bench.publish_portable(name, "1.0");
+        }
+        bench.publish_amd("1.0");
         bench
     }
 
     /// Every starter program shares one version; `Some.Extra` is only in the index.
     fn publish(&self, version: &str) {
-        let ids = PROGRAMS.iter().map(|program| program.id).chain([EXTRA]);
+        let is_winget = |id: &&str| ORIGINS.iter().all(|(other, _)| other != id);
+        let ids = PROGRAMS.iter().map(|program| program.id).filter(is_winget).chain([EXTRA]);
         let rows: Vec<_> = ids.clone().map(|id| (id, id, version)).collect();
         self.server.set("index", Reply::File(index_package(&rows)));
         ids.for_each(|id| self.publish_program(id, version, None));
+    }
+
+    fn publish_portable(&self, name: &str, version: &str) {
+        let content = format!("{name} {version}").into_bytes();
+        let hash: Sha256 = <[u8; 32]>::from(sha2::Sha256::digest(&content)).into();
+        let file = format!("files/{version}/{name}.zip");
+        let url = self.server.url(&file);
+        let manifest = format!(r#"{{"version":"{version}","url":"{url}","hash":"{hash}"}}"#);
+        self.server.set(&format!("scoop/{name}.json"), Reply::File(manifest.into()));
+        self.server.set(&file, Reply::File(content));
+    }
+
+    /// A package like the ones on Chocolatey: a description and a script that is only read.
+    fn publish_amd(&self, version: &str) {
+        let content = format!("amd {version}").into_bytes();
+        let hash: Sha256 = <[u8; 32]>::from(sha2::Sha256::digest(&content)).into();
+        let file = format!("files/amd-{version}.exe");
+        let script = format!(
+            "$packageArgs = @{{\n  url64\t = '{}'\n  checksum64 = '{hash}'\n}}",
+            self.server.url(&file)
+        );
+        let name = "amd-software-adrenalin-edition";
+        let package = zip_entries(&[
+            (&format!("{name}.nuspec"), format!("<version>{version}</version>").as_bytes()),
+            ("tools/chocolateyinstall.ps1", script.as_bytes()),
+        ]);
+        self.server.set(&format!("chocolatey/{name}"), Reply::File(package));
+        self.server.set(&file, Reply::File(content));
     }
 
     fn publish_program(&self, id: &str, version: &str, reply: Option<Reply>) {
@@ -74,6 +108,10 @@ impl Bench {
             http: HttpClient::for_local_server(),
             index_url: self.server.url("index"),
             manifests_url: self.server.url("manifests/"),
+            feeds: Feeds {
+                scoop: self.server.url("scoop/"),
+                chocolatey: self.server.url("chocolatey/"),
+            },
             drives: Arc::new(move || match drives.lock().unwrap().clone() {
                 drives if drives.iter().any(|drive| drive.serial == BROKEN) => {
                     Err(std::io::Error::other("no response"))
@@ -129,8 +167,8 @@ fn status_of(session: &Session, id: &str) -> (Option<Status>, Option<String>) {
 fn fills_updates_and_rolls_back_a_usb() {
     let bench = Bench::new();
     let mut session = bench.open_ready();
-    let selected = PROGRAMS.len() - 1;
-    assert_eq!(session.programs_to_apply().len(), selected, "HWiNFO starts unselected");
+    let selected = PROGRAMS.iter().filter(|program| program.selected).count();
+    assert_eq!(session.programs_to_apply().len(), selected);
     session.apply();
     finish(&mut session);
     assert!(session.programs_to_apply().is_empty() && session.programs_to_update().is_empty());
@@ -149,6 +187,85 @@ fn fills_updates_and_rolls_back_a_usb() {
     finish(&mut session);
     assert_eq!(status_of(&session, CPU_Z), (Some(Status::Outdated), None));
     assert_eq!(session.programs_to_update().len(), 1);
+}
+
+#[test]
+fn installs_and_updates_programs_that_winget_does_not_describe() {
+    const PORTABLE: &str = "CPUID.CPU-Z.Portable";
+    const AMD: &str = "AMD.AdrenalinEdition";
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    assert!(session.index_error().is_none());
+    for program in PROGRAMS {
+        session.set_selected(program.id, [CPU_Z, PORTABLE, AMD].contains(&program.id));
+    }
+    session.apply();
+    finish(&mut session);
+    for id in [CPU_Z, PORTABLE, AMD] {
+        assert_eq!(status_of(&session, id), (Some(Status::UpToDate), None), "{id}");
+    }
+    assert!(bench.usb.path().join("Tools/Diagnostics/cpu-z.zip").exists());
+    assert!(bench.usb.path().join("Tools/Drivers/amd-1.0.exe").exists());
+
+    bench.publish_portable("cpu-z", "1.1");
+    bench.server.set("chocolatey/amd-software-adrenalin-edition", Reply::Status(503));
+    session.refresh_index();
+    wait(&mut session, |session| !session.is_refreshing());
+    assert!(session.index_error().unwrap().contains("503"));
+    assert_eq!(session.programs_to_update(), [(PORTABLE.to_owned(), Group::Diagnostics)]);
+    assert_eq!(status_of(&session, AMD).0, Some(Status::UpToDate), "keeps the last version");
+    session.update_all();
+    finish(&mut session);
+    assert_eq!(status_of(&session, PORTABLE), (Some(Status::UpToDate), None));
+}
+
+#[test]
+fn copies_the_portable_file_of_a_winget_program() {
+    const SUMATRA: &str = "SumatraPDF.SumatraPDF";
+    const PORTABLE: &str = "SumatraPDF.SumatraPDF.Portable";
+    let bench = Bench::new();
+    let entry = |kind: &str, file: &str| {
+        let hash: Sha256 = <[u8; 32]>::from(sha2::Sha256::digest(file)).into();
+        bench.server.set(file, Reply::File(file.into()));
+        let url = bench.server.url(file);
+        format!("- Architecture: x64\n  {kind}\n  InstallerUrl: {url}\n  InstallerSha256: {hash}\n")
+    };
+    let manifest = format!(
+        "PackageIdentifier: {SUMATRA}\nInstallers:\n{}{}",
+        entry("InstallerType: nullsoft", "setup.exe"),
+        entry("InstallerType: zip\n  NestedInstallerType: portable", "portable.zip"),
+    );
+    let path = format!("manifests/s/SumatraPDF/SumatraPDF/1.0/{SUMATRA}.installer.yaml");
+    bench.server.set(&path, Reply::File(manifest.into()));
+
+    let mut session = bench.open_ready();
+    for program in PROGRAMS {
+        session.set_selected(program.id, [SUMATRA, PORTABLE].contains(&program.id));
+    }
+    session.apply();
+    finish(&mut session);
+    for (id, file) in [(SUMATRA, "setup.exe"), (PORTABLE, "portable.zip")] {
+        assert_eq!(status_of(&session, id), (Some(Status::UpToDate), None), "{id}");
+        let copied = fs::read_to_string(bench.usb.path().join("Tools/Essentials").join(file));
+        assert_eq!(copied.unwrap(), file);
+    }
+}
+
+#[test]
+fn a_program_without_a_known_latest_version_is_not_called_up_to_date() {
+    const AMD: &str = "AMD.AdrenalinEdition";
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    session.set_selected(AMD, true);
+    session.apply();
+    finish(&mut session);
+    drop(session);
+
+    fs::remove_file(bench.pc.path().join("index/feeds.json")).unwrap();
+    bench.server.set("chocolatey/amd-software-adrenalin-edition", Reply::Status(503));
+    let session = bench.open_ready();
+    assert_eq!(status_of(&session, AMD), (Some(Status::Unknown), None));
+    assert_eq!(status_of(&session, CPU_Z), (Some(Status::UpToDate), None));
 }
 
 #[test]

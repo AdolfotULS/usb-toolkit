@@ -149,7 +149,7 @@ fn installs_updates_and_rolls_back() {
     bench.assert_complete("1.0", &content(1));
     let found = bench.found(ID).unwrap();
     assert_eq!(status(Some(&found), Some("1.0")), Status::UpToDate);
-    assert_eq!(status(Some(&found), None), Status::UpToDate);
+    assert_eq!(status(Some(&found), None), Status::Unknown);
     assert_eq!(status(Some(&found), Some("2.0")), Status::Outdated);
     assert!(!found.can_roll_back);
 
@@ -246,6 +246,18 @@ fn a_package_that_declares_a_huge_file_is_rejected() {
     bench.server.set("mirror/1.0/app.exe", Reply::File(huge));
     let error = bench.install(ID, "1.0").unwrap_err();
     assert!(error.to_string().contains("declares a file"), "{error}");
+}
+
+#[test]
+fn a_vendor_that_answers_with_a_web_page_did_not_deliver() {
+    let bench = bench_with_mirror(None);
+    bench.publish_with_hash(ID, "1.0", "app.exe", sha256(&content(1)), Reply::WebPage);
+    let error = bench.install(ID, "1.0").unwrap_err();
+    assert!(error.to_string().contains("sent a web page"), "{error}");
+
+    bench.server.set("mirror/1.0/app.exe", Reply::File(content(1)));
+    bench.install(ID, "1.0").unwrap();
+    assert_eq!(bench.installed_files(), ["app.exe"]);
 }
 
 #[test]
