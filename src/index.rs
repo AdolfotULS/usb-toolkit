@@ -148,7 +148,9 @@ impl Catalog {
     fn with_other_origins(mut self, versions: &BTreeMap<String, String>) -> Self {
         for (id, origin) in ORIGINS {
             let version = match origin {
-                Origin::WingetPortable(base) => self.find(base).map(|package| &package.version),
+                Origin::WingetPortable(base) | Origin::Extracted { archive: base, .. } => {
+                    self.find(base).map(|package| &package.version)
+                }
                 _ => versions.get(id),
             };
             let program = PROGRAMS.iter().find(|program| program.id == id);

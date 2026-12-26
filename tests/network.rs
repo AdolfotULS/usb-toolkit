@@ -58,6 +58,8 @@ fn every_other_origin_describes_a_file() {
                 let version = &catalog.find(program).unwrap().version;
                 fetch_installer(&http, &base, program, version, Wanted::Portable).unwrap()
             }
+            // Its ZIP file is checked with its own ID.
+            Origin::Extracted { .. } => continue,
             _ => Feeds::default().fetch(&http, id).unwrap().unwrap().installer,
         };
         println!("{id} {} {}", complete.find(id).unwrap().version, installer.url);

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
@@ -18,8 +18,12 @@ use crate::{
 };
 
 const FORMAT: u32 = 1;
+/// Stops older versions of the app, which would drop the list of files of a folder.
+const FORMAT_WITH_FOLDERS: u32 = 2;
+/// Leaves room for the letter, `Tools` and the folders before it within the 260 of Windows.
+const MAX_INNER_PATH: usize = 140;
 const MAX_STATE_SIZE: u64 = 16 * 1024 * 1024;
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// Location of a program relative to `Tools`, always `<group>/<file name>`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,11 +68,72 @@ impl TryFrom<String> for ToolPath {
     }
 }
 
+/// Location of a file inside the folder of a program, with `/` between its parts.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct InnerPath(String);
+
+impl InnerPath {
+    pub(crate) fn key(&self) -> String {
+        self.0.to_uppercase()
+    }
+
+    pub(crate) fn resolve(&self, folder: &Path) -> PathBuf {
+        folder.join(self.0.replace('/', "\\"))
+    }
+
+    /// Programs rewrite these files, so a change in them is not damage.
+    pub(crate) fn is_settings(&self) -> bool {
+        self.key().ends_with(".INI")
+    }
+}
+
+impl fmt::Display for InnerPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl From<InnerPath> for String {
+    fn from(path: InnerPath) -> Self {
+        path.0
+    }
+}
+
+impl TryFrom<String> for InnerPath {
+    type Error = String;
+
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        if text.chars().count() <= MAX_INNER_PATH && text.split('/').all(is_safe_file_name) {
+            Ok(Self(text))
+        } else {
+            Err(format!("path not allowed: {text}"))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub version: String,
     pub path: ToolPath,
+    /// Of the downloaded file, also when it was extracted.
     pub sha256: Sha256,
+    /// What an extracted program contains; then `path` is its folder. Empty for a single file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<InnerPath, Sha256>,
+}
+
+impl Release {
+    pub fn is_folder(&self) -> bool {
+        !self.files.is_empty()
+    }
+}
+
+/// Files of an extracted program that a newer version no longer has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderLeftovers {
+    pub folder: ToolPath,
+    pub files: BTreeSet<InnerPath>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,11 +151,18 @@ pub struct State {
     /// Replaced files that could not be deleted yet, for example because they were open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leftovers: Vec<ToolPath>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_leftovers: Vec<FolderLeftovers>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { format: FORMAT, programs: BTreeMap::new(), leftovers: Vec::new() }
+        Self {
+            format: FORMAT,
+            programs: BTreeMap::new(),
+            leftovers: Vec::new(),
+            folder_leftovers: Vec::new(),
+        }
     }
 }
 
@@ -102,9 +174,24 @@ impl State {
             .map(|(id, _)| id.as_str())
     }
 
+    /// Keys of the files that this app copied into the folder of a program.
+    pub(crate) fn files_in(&self, folder: &ToolPath) -> HashSet<String> {
+        let installed = self
+            .programs
+            .values()
+            .filter(|installed| installed.release.path.is_same_file(folder))
+            .flat_map(|installed| installed.release.files.keys());
+        let leftovers = self
+            .folder_leftovers
+            .iter()
+            .filter(|leftovers| leftovers.folder.is_same_file(folder))
+            .flat_map(|leftovers| &leftovers.files);
+        installed.chain(leftovers).map(InnerPath::key).collect()
+    }
+
     fn validate(self) -> Result<Self> {
         let damaged = |detail: String| Err(Error::DamagedState(detail));
-        if self.format != FORMAT {
+        if ![FORMAT, FORMAT_WITH_FOLDERS].contains(&self.format) {
             return damaged(format!("unknown format {}", self.format));
         }
         let mut paths = HashSet::new();
@@ -172,7 +259,10 @@ impl Store {
 
     pub fn save(&self, state: &State) -> Result<()> {
         self.check_folders()?;
-        write_json(&self.state_file(), state)
+        let mut releases = state.programs.values().map(|installed| &installed.release);
+        let has_folders = !state.folder_leftovers.is_empty() || releases.any(Release::is_folder);
+        let format = if has_folders { FORMAT_WITH_FOLDERS } else { FORMAT };
+        write_json(&self.state_file(), &State { format, ..state.clone() })
     }
 
     pub fn set_damaged_state_aside(&self) -> Result<()> {
@@ -268,6 +358,7 @@ mod tests {
             version: "1.0".into(),
             path: path.to_owned().try_into().unwrap(),
             sha256: [7; 32].into(),
+            files: BTreeMap::new(),
         }
     }
 
