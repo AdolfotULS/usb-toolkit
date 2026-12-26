@@ -20,6 +20,7 @@ use usb_toolkit::{
     github::Repository,
     hash::Sha256,
     http::HttpClient,
+    rst,
     session::{Row, Session, Sources},
     starter::{Group, PROGRAMS},
 };
@@ -126,6 +127,7 @@ impl Bench {
             }),
             drive_poll: Duration::from_millis(20),
             picker: Arc::new(|_| Vec::new()),
+            rst: rst::Tools::default(),
         }
     }
 

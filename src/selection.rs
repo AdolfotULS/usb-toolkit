@@ -13,6 +13,7 @@ use crate::{
     github::GithubTool,
     local::LocalTool,
     names::is_valid_package_id,
+    rst::{self, Branch},
     starter::PROGRAMS,
 };
 
@@ -26,6 +27,8 @@ pub struct Selection {
     local: BTreeMap<String, LocalTool>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     github: BTreeMap<String, GithubTool>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    rst: BTreeMap<String, Branch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +48,9 @@ impl Selection {
         if let Some(tool) = self.github.get(id) {
             return tool.selected;
         }
+        if let Some(branch) = self.rst.get(id) {
+            return branch.selected;
+        }
         let initial = PROGRAMS.iter().any(|program| program.id == id && program.selected);
         self.changed.get(id).copied().unwrap_or(initial)
     }
@@ -56,6 +62,8 @@ impl Selection {
             tool.selected = selected;
         } else if let Some(tool) = self.github.get_mut(id) {
             tool.selected = selected;
+        } else if let Some(branch) = self.rst.get_mut(id) {
+            branch.selected = selected;
         } else {
             self.changed.insert(id.to_owned(), selected);
         }
@@ -76,11 +84,15 @@ impl Selection {
         self.custom.remove(id);
         self.local.remove(id);
         self.github.remove(id);
+        self.rst.remove(id);
     }
 
     /// Whether the user added it, so it can be removed from the list.
     pub fn is_custom(&self, id: &str) -> bool {
-        self.custom.contains_key(id) || self.local.contains_key(id) || self.github.contains_key(id)
+        self.custom.contains_key(id)
+            || self.local.contains_key(id)
+            || self.github.contains_key(id)
+            || self.rst.contains_key(id)
     }
 
     /// Fails when another tool has the same folder on the USB.
@@ -105,6 +117,21 @@ impl Selection {
 
     pub fn find_local(&self, id: &str) -> Option<&LocalTool> {
         self.local.get(id)
+    }
+
+    /// Replaces the version of its branch and keeps its mark.
+    pub fn set_branch(&mut self, branch: Branch) {
+        let id = rst::id_of(branch.major);
+        let selected = self.rst.get(&id).map_or(branch.selected, |known| known.selected);
+        self.rst.insert(id, Branch { selected, ..branch });
+    }
+
+    pub fn branches(&self) -> impl Iterator<Item = (&str, &Branch)> {
+        self.rst.iter().map(|(id, branch)| (id.as_str(), branch))
+    }
+
+    pub fn find_branch(&self, id: &str) -> Option<&Branch> {
+        self.rst.get(id)
     }
 
     pub fn add_github(&mut self, tool: GithubTool) {
@@ -151,6 +178,7 @@ impl SelectionFile {
         };
         selection.custom.retain(|id, _| is_valid_package_id(id));
         selection.local.retain(|id, tool| tool.is_valid(id));
+        selection.rst.retain(|id, branch| branch.is_valid(id));
         selection.github.retain(|id, tool| tool.repository.id() == *id);
         Ok(selection)
     }

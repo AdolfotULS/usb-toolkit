@@ -27,9 +27,11 @@ use crate::{
     local::{self, LocalTool, Snapshot},
     manifest::{Installer, MANIFESTS_URL},
     names::is_own_id,
+    rst::{self, Branch, Setup},
     selection::{Selection, SelectionFile},
     starter::{Group, PROGRAMS},
     state::{Layout, Release},
+    version,
 };
 
 const SEARCH_LIMIT: usize = 30;
@@ -41,6 +43,7 @@ pub type DriveList = Arc<dyn Fn() -> std::io::Result<Vec<Drive>> + Send + Sync>;
 pub enum Pick {
     File,
     Folder,
+    IntelSetups,
 }
 
 /// Asks the user for files or folders of this PC. Nothing is returned when they cancel.
@@ -56,6 +59,7 @@ pub struct Sources {
     pub drives: DriveList,
     pub drive_poll: Duration,
     pub picker: Picker,
+    pub rst: rst::Tools,
 }
 
 impl Default for Sources {
@@ -69,6 +73,7 @@ impl Default for Sources {
             drives: Arc::new(usb_drives),
             drive_poll: Duration::from_secs(3),
             picker: Arc::new(pick),
+            rst: rst::Tools::default(),
         }
     }
 }
@@ -76,11 +81,12 @@ impl Default for Sources {
 fn pick(what: Pick) -> Vec<PathBuf> {
     let dialog = rfd::FileDialog::new();
     match what {
-        Pick::File => dialog.pick_file(),
-        Pick::Folder => dialog.pick_folder(),
+        Pick::File => dialog.pick_file().into_iter().collect(),
+        Pick::Folder => dialog.pick_folder().into_iter().collect(),
+        Pick::IntelSetups => {
+            dialog.add_filter("Intel RST setup", &["exe"]).pick_files().unwrap_or_default()
+        }
     }
-    .into_iter()
-    .collect()
 }
 
 enum Event {
@@ -92,7 +98,11 @@ enum Event {
     Progress(String, Progress),
     Finished(String, Result<Found>),
     Scanned(String, Result<Snapshot>),
-    Picked(Vec<PathBuf>),
+    Picked(Pick, Vec<PathBuf>),
+    SetupChecked(Result<Setup>),
+    Imported(Result<Branch>),
+    ImportStep(ImportStep),
+    ImportEnded,
     PickerClosed,
     SelectionNotSaved(Error),
     JobEnded,
@@ -130,17 +140,34 @@ pub enum Activity {
     Running(Progress),
 }
 
+/// The setups of Intel RST are first checked, then the user confirms, and then they are extracted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportStep {
+    Checking,
+    Extracting(String),
+}
+
+#[derive(Default)]
+pub struct Import {
+    pub step: Option<ImportStep>,
+    /// Signed by Intel and waiting for the user to accept running them.
+    pub setups: Vec<Setup>,
+    pub errors: Vec<String>,
+    pub is_cancelling: bool,
+}
+
 enum Task {
     Package(Request),
     Local { id: String, tool: LocalTool, replaces_changes: bool },
     Release { id: String, published: Published, folder: Option<String> },
+    Branch { id: String, branch: Branch },
 }
 
 impl Task {
     fn id(&self) -> &str {
         match self {
             Self::Package(request) => &request.id,
-            Self::Local { id, .. } | Self::Release { id, .. } => id,
+            Self::Local { id, .. } | Self::Release { id, .. } | Self::Branch { id, .. } => id,
         }
     }
 }
@@ -183,6 +210,8 @@ pub struct Session {
     is_busy: bool,
     is_auto_select_paused: bool,
     is_picking: bool,
+    import: Import,
+    cancel_import: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -236,6 +265,8 @@ impl Session {
             is_busy: false,
             is_auto_select_paused: false,
             is_picking: false,
+            import: Import::default(),
+            cancel_import: Arc::default(),
         };
         session.watch_drives();
         session.refresh(false);
@@ -323,7 +354,7 @@ impl Session {
     }
 
     /// Opens a system dialog without blocking the window.
-    pub fn pick_local(&mut self, what: Pick) {
+    pub fn pick(&mut self, what: Pick) {
         if self.is_picking {
             return;
         }
@@ -331,7 +362,7 @@ impl Session {
         let (events, picker) = (self.events(), self.sources.picker.clone());
         thread::spawn(move || {
             let events = EndsWith { events, last: Some(Event::PickerClosed) };
-            events.send(Event::Picked(picker(what)));
+            events.send(Event::Picked(what, picker(what)));
         });
     }
 
@@ -344,6 +375,83 @@ impl Session {
             }
             Err(error) => self.notice = Some(error.to_string()),
         }
+    }
+
+    pub fn import(&self) -> &Import {
+        &self.import
+    }
+
+    /// The branches that would cover more PCs, and which ones.
+    pub fn missing_branches(&self) -> impl Iterator<Item = (u32, &'static str)> {
+        let is_missing = |major| self.selection.find_branch(&rst::id_of(major)).is_none();
+        rst::BRANCHES.into_iter().filter(move |(major, _)| is_missing(*major))
+    }
+
+    /// Only reads the files; running them needs `import_setups`.
+    pub fn check_setups(&mut self, paths: Vec<PathBuf>) {
+        if self.import.step.is_some() || paths.is_empty() {
+            return;
+        }
+        self.import = Import { step: Some(ImportStep::Checking), ..Import::default() };
+        self.run_import(move |sources, _, events, cancel| {
+            for path in paths {
+                if files::check_cancelled(cancel).is_err() {
+                    return;
+                }
+                let check = || sources.rst.check(&path);
+                let result = catch_unwind(AssertUnwindSafe(check)).unwrap_or(Err(Error::Internal));
+                events.send(Event::SetupChecked(result));
+            }
+        });
+    }
+
+    /// The user accepted running the setups to extract their drivers.
+    pub fn import_setups(&mut self) {
+        if self.import.step.is_some() || self.import.setups.is_empty() {
+            return;
+        }
+        let setups = std::mem::take(&mut self.import.setups);
+        self.import = Import { step: Some(ImportStep::Checking), ..Import::default() };
+        let mut imported: BTreeMap<_, _> = self
+            .selection
+            .branches()
+            .map(|(_, branch)| (branch.major, branch.version.clone()))
+            .collect();
+        self.run_import(move |sources, engine, events, cancel| {
+            for setup in setups {
+                if files::check_cancelled(cancel).is_err() {
+                    return;
+                }
+                events.send(Event::ImportStep(ImportStep::Extracting(setup.version.clone())));
+                let import = || sources.rst.import(engine.cache(), &setup.path, &imported, cancel);
+                let result = catch_unwind(AssertUnwindSafe(import)).unwrap_or(Err(Error::Internal));
+                if let Ok(branch) = &result {
+                    imported.insert(branch.major, branch.version.clone());
+                }
+                events.send(Event::Imported(result));
+            }
+        });
+    }
+
+    pub fn discard_setups(&mut self) {
+        self.import.setups.clear();
+    }
+
+    pub fn cancel_import(&mut self) {
+        self.import.is_cancelling = true;
+        self.cancel_import.store(true, Ordering::Relaxed);
+    }
+
+    /// It only writes to the cache of this PC, so it does not need a USB drive.
+    fn run_import(
+        &mut self,
+        work: impl FnOnce(&Sources, &Engine, &Events, &AtomicBool) + Send + 'static,
+    ) {
+        self.cancel_import = Arc::default();
+        let events = EndsWith { events: self.events(), last: Some(Event::ImportEnded) };
+        let (sources, engine) = (self.sources.clone(), self.engine.clone());
+        let cancel = self.cancel_import.clone();
+        thread::spawn(move || work(&sources, &engine, &events, &cancel));
     }
 
     /// Returns whether the text was a repository.
@@ -423,6 +531,11 @@ impl Session {
             self.selection.github().filter(|_| group == Group::Custom).map(|(id, tool)| {
                 self.row(id, &tool.repository.to_string(), self.github_notices(id, tool))
             });
+        let branches = self
+            .selection
+            .branches()
+            .filter(|_| group == Group::Drivers)
+            .map(|(id, branch)| self.row(id, &branch_name(branch.major), Vec::new()));
         let custom = self
             .selection
             .custom()
@@ -440,9 +553,10 @@ impl Session {
                 let known = package.map(|package| package.name.as_str());
                 let folder = found.installed.release.path.file_name.as_str();
                 let name = known.unwrap_or(if is_own_id(id) { folder } else { id });
-                self.row(id, name, Vec::new())
+                let branch = rst::branch_of(id).map(branch_name);
+                self.row(id, branch.as_deref().unwrap_or(name), Vec::new())
             });
-        starters.chain(custom).chain(local).chain(github).chain(unlisted).collect()
+        starters.chain(branches).chain(custom).chain(local).chain(github).chain(unlisted).collect()
     }
 
     fn local_notices(&self, id: &str, tool: &LocalTool) -> Vec<String> {
@@ -493,13 +607,17 @@ impl Session {
         })
     }
 
-    fn row(&self, id: &str, name: &str, notices: Vec<String>) -> Row {
+    fn row(&self, id: &str, name: &str, mut notices: Vec<String>) -> Row {
+        notices.extend(rst::branch_of(id).map(branch_notice));
         let found = self.found_program(id);
         let latest = self.latest(id);
         let status = self.found.as_ref().map(|_| match found {
             Some(found) if local::is_local(id) => self.local_status(id, found),
             Some(found) if let Some(tool) = self.selection.find_github(id) => {
                 self.release_status(id, tool, found)
+            }
+            Some(found) if let Some(branch) = self.selection.find_branch(id) => {
+                branch_status(branch, found)
             }
             found => status(found, latest),
         });
@@ -557,6 +675,9 @@ impl Session {
     }
 
     fn latest(&self, id: &str) -> Option<&str> {
+        if let Some(branch) = self.selection.find_branch(id) {
+            return Some(&branch.version);
+        }
         if self.selection.find_github(id).is_some() {
             return self.known_releases.get(id).map(|known| known.latest.version.as_str());
         }
@@ -595,7 +716,7 @@ impl Session {
                 && match row.status {
                     Some(Status::NotInstalled | Status::Modified) => row.selected || !row.is_listed,
                     Some(Status::Outdated) => true,
-                    Some(Status::UpToDate | Status::Unknown) | None => false,
+                    Some(Status::UpToDate | Status::Unknown | Status::Imported) | None => false,
                 }
         })
     }
@@ -638,6 +759,8 @@ impl Session {
         for (id, group) in programs {
             if let Some(tool) = self.selection.find_local(&id).cloned() {
                 tasks.push(Task::Local { id, tool, replaces_changes: false });
+            } else if let Some(branch) = self.selection.find_branch(&id).cloned() {
+                tasks.push(Task::Branch { id, branch });
             } else if let Some(tool) = self.selection.find_github(&id) {
                 match self.release_task(&id, tool) {
                     Ok(task) => tasks.push(task),
@@ -859,7 +982,26 @@ impl Session {
                 });
                 self.snapshots.insert(id, result);
             }
-            Event::Picked(sources) => sources.into_iter().for_each(|source| self.add_local(source)),
+            Event::Picked(Pick::IntelSetups, sources) => self.check_setups(sources),
+            Event::Picked(Pick::File | Pick::Folder, sources) => {
+                sources.into_iter().for_each(|source| self.add_local(source));
+            }
+            Event::SetupChecked(Ok(setup)) => self.import.setups.push(setup),
+            Event::Imported(Ok(branch)) => {
+                self.errors.remove(&rst::id_of(branch.major));
+                self.selection.set_branch(branch);
+                self.save_selection();
+            }
+            Event::SetupChecked(Err(Error::Cancelled)) | Event::Imported(Err(Error::Cancelled)) => {
+            }
+            Event::SetupChecked(Err(error)) | Event::Imported(Err(error)) => {
+                self.import.errors.push(error.to_string());
+            }
+            Event::ImportStep(step) => self.import.step = Some(step),
+            Event::ImportEnded => {
+                self.import.step = None;
+                self.import.is_cancelling = false;
+            }
             Event::PickerClosed => self.is_picking = false,
             Event::SelectionNotSaved(error) => {
                 self.notice = Some(format!("The selection was not saved. {error}"));
@@ -914,6 +1056,29 @@ impl Session {
         self.found = None;
         self.usb_error = None;
         self.errors.clear();
+    }
+}
+
+fn branch_name(major: u32) -> String {
+    format!("Intel RST {major}.x")
+}
+
+fn branch_notice(major: u32) -> String {
+    let compatible = rst::compatible_with(major).map(|text| format!("For {text}."));
+    compatible.unwrap_or_else(|| "This app does not know which PCs this branch is for.".into())
+}
+
+/// Another PC can have imported a newer version, and updating must not take it back.
+fn branch_status(branch: &Branch, found: &Found) -> Status {
+    let installed = &found.installed.release;
+    if !found.intact {
+        Status::Modified
+    } else if installed.sha256 == branch.sha256 {
+        Status::Imported
+    } else if version::compare(&installed.version, &branch.version).is_gt() {
+        Status::Unknown
+    } else {
+        Status::Outdated
     }
 }
 
@@ -996,6 +1161,11 @@ impl Job {
             Task::Package(request) => {
                 self.run_program(request.id.clone(), |target, report, cancel| {
                     self.engine.install(target, &request, report, cancel)
+                });
+            }
+            Task::Branch { id, branch } => {
+                self.run_program(id, |target, report, cancel| {
+                    self.engine.install_branch(target, &branch, report, cancel)
                 });
             }
             Task::Release { id, published, folder } => {

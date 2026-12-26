@@ -9,7 +9,8 @@ use crate::{
     drives::Drive,
     engine::{Phase, Progress, Status},
     error::{Error, size_text},
-    session::{Activity, Pick, ReleaseFiles, Row, Session},
+    rst,
+    session::{Activity, ImportStep, Pick, ReleaseFiles, Row, Session},
     starter::Group,
 };
 
@@ -276,7 +277,7 @@ fn show_local_buttons(session: &mut Session, ui: &mut Ui) {
         for (text, what) in [("File…", Pick::File), ("Folder…", Pick::Folder)] {
             let button = ui.add_enabled(!session.is_picking(), Button::new(text));
             if button.on_hover_text(hint).clicked() {
-                session.pick_local(what);
+                session.pick(what);
             }
         }
     });
@@ -306,7 +307,7 @@ fn show_repository(session: &mut Session, repository: &mut String, ui: &mut Ui) 
 
 fn show_group(session: &mut Session, view: &mut View, group: Group, ui: &mut Ui) {
     let rows = session.rows(group);
-    if rows.is_empty() {
+    if rows.is_empty() && group != Group::Drivers {
         return;
     }
     ui.add_space(10.0);
@@ -320,6 +321,77 @@ fn show_group(session: &mut Session, view: &mut View, group: Group, ui: &mut Ui)
         ui.separator();
         show_row(session, view, &row, ui);
     }
+    if group == Group::Drivers {
+        ui.separator();
+        show_import(session, ui);
+    }
+}
+
+fn show_import(session: &mut Session, ui: &mut Ui) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Intel RST drivers for “Load driver” in Windows Setup");
+        let page = ui.button("Open Intel download page");
+        if page.on_hover_text(rst::DOWNLOAD_PAGE).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(rst::DOWNLOAD_PAGE));
+        }
+        let can_import = session.import().step.is_none() && !session.is_picking();
+        let import = ui.add_enabled(can_import, Button::new("Import SetupRST.exe…"));
+        let hint = "One or several files that you downloaded from Intel";
+        if import.on_hover_text(hint).clicked() {
+            session.pick(Pick::IntelSetups);
+        }
+    });
+    ui.label(
+        "Intel does not let this app download them or know whether there is a newer version. Check its page from time to time.",
+    );
+    let missing: Vec<_> = session
+        .missing_branches()
+        .map(|(major, compatible)| format!("{major}.x: {compatible}"))
+        .collect();
+    if !missing.is_empty() {
+        ui.label(format!("Import these branches to cover more PCs. {}.", missing.join(". ")));
+    }
+    for error in &session.import().errors {
+        show_error(error, ui);
+    }
+    show_import_step(session, ui);
+}
+
+fn show_import_step(session: &mut Session, ui: &mut Ui) {
+    let import = session.import();
+    let is_cancelling = import.is_cancelling;
+    if let Some(step) = import.step.clone() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(match step {
+                _ if is_cancelling => "Cancelling…".into(),
+                ImportStep::Checking => "Checking the signature…".into(),
+                ImportStep::Extracting(version) => {
+                    format!("Extracting the drivers of {version}. Accept the Windows prompt…")
+                }
+            });
+            if !is_cancelling && ui.button("Cancel import").clicked() {
+                session.cancel_import();
+            }
+        });
+        return;
+    }
+    if import.setups.is_empty() {
+        return;
+    }
+    let versions: Vec<_> = import.setups.iter().map(|setup| setup.version.as_str()).collect();
+    ui.label(format!(
+        "Signed by Intel: {}. To extract the drivers, the Intel setup has to run once for each file and Windows will ask for administrator permission. Nothing is installed on this PC.",
+        versions.join(", ")
+    ));
+    ui.horizontal(|ui| {
+        if ui.button("Extract drivers").clicked() {
+            session.import_setups();
+        }
+        if ui.button("Do not extract").clicked() {
+            session.discard_setups();
+        }
+    });
 }
 
 fn show_row(session: &mut Session, view: &mut View, row: &Row, ui: &mut Ui) {
@@ -461,6 +533,11 @@ fn show_status(row: &Row, ui: &mut Ui) {
         (_, None) => _ = ui.weak("—"),
         (_, Some(Status::NotInstalled)) => _ = ui.label("Not installed"),
         (_, Some(Status::UpToDate)) => _ = ui.colored_label(good, "Up to date"),
+        (_, Some(Status::Imported)) => {
+            ui.label("Last imported").on_hover_text(
+                "It is the last version that you imported on this PC. Intel may have published a newer one.",
+            );
+        }
         (_, Some(Status::Outdated)) => _ = ui.colored_label(warning, "Outdated"),
         (_, Some(Status::Unknown)) => {
             ui.label("Unknown").on_hover_text(
