@@ -26,12 +26,25 @@ Los programas con versión portable tienen casillas propias, que empiezan desmar
 
 Al actualizar una carpeta, la app solo cambia los archivos que copió ella. Los que añadas tú y la configuración del programa (`.ini`) se conservan. Restaurar la versión anterior de una carpeta necesita su ZIP en la caché del PC: si la copiaste desde otro PC, no se podrá restaurar. VLC tiene casi 600 archivos, así que su carpeta tarda más en copiarse que el ZIP.
 
+### Archivos y carpetas propias
+
+Con **File…** o **Folder…** agregas un archivo o una carpeta de tu PC. Se copia en `Tools\Custom\<nombre>` y **Update all** la mantiene al día:
+
+- Los cambios se detectan por contenido y solo se copian los archivos que cambiaron. Si editas el original con la app abierta, pulsa **Check again**.
+- Si borras un archivo del original, se borra también del USB, salvo que lo hayas modificado allí. Los archivos que añadas a la carpeta del USB se conservan.
+- Si cambias la copia del USB, aparece **Modified** y la app pregunta antes de reemplazarla.
+- Los `.ini` se actualizan como cualquier otro archivo.
+- Si el original no está disponible, la copia del USB se conserva.
+- No se admiten enlaces ni un original que esté en el mismo USB. Las carpetas vacías no se copian.
+
+La ruta del original se guarda solo en el PC. La versión que se muestra es la fecha del archivo más reciente. Cada versión guardada ocupa en la caché del PC lo mismo que la carpeta. Si dos PC tienen una herramienta con el mismo nombre, para la app es la misma: cada uno copia su contenido.
+
 | Estado | Significado |
 | --- | --- |
 | Not installed | No está en el USB |
 | Up to date | Coincide con la última versión del índice |
 | Outdated | Hay una versión más nueva |
-| Unknown | El archivo está intacto, pero no se sabe cuál es la última versión; actualiza el índice |
+| Unknown | El archivo está intacto, pero no se sabe cuál es la última versión; actualiza el índice o comprueba que el original esté disponible |
 | Modified | El archivo falta, no se puede leer o cambió desde que se copió |
 | Error | La última operación falló; debajo se explica por qué y qué hacer |
 
@@ -45,7 +58,7 @@ Desmarcar un programa no lo borra del USB.
 | --- | --- |
 | `<USB>\Tools\Diagnostics`, `Drivers`, `Essentials`, `Custom` | Los archivos tal como los entrega el fabricante |
 | `<USB>\Tools\.toolkit\state.json` | Versión, ruta y SHA256 de cada programa |
-| `%LOCALAPPDATA%\usb-toolkit` | Índice, selección y caché con las versiones anteriores |
+| `%LOCALAPPDATA%\usb-toolkit` | Índice, selección, rutas de las herramientas propias y caché con las versiones anteriores |
 
 La app no toca nada fuera de `Tools\` ni archivos que no figuren en su registro. Si retiras el USB durante una copia, queda completa la versión anterior o la nueva, y la operación se termina o se descarta al volver a conectarlo. Si quedaron programas sin copiar o actualizar, al reconectar el mismo USB aparece **Resume** para continuar solo con ellos; la app no sigue por su cuenta y lo olvida si la cierras.
 
@@ -104,7 +117,7 @@ cargo test --test network -- --ignored
 
 ## Próximas etapas
 
-- **Etapa 2:** importación asistida de Intel RST, carpeta local y herramientas propias publicadas en Releases.
+- **Etapa 2:** importación asistida de Intel RST y herramientas propias publicadas en Releases.
 - **Etapa 3:** autoactualización de la app y actualización opcional de Ventoy.
 
 ## Licencia

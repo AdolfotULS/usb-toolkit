@@ -6,7 +6,8 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 
 - `http`, `index`, `manifest`, `version`: read the winget index and choose an installer.
 - `feeds`: programs that winget does not describe (portable versions and AMD), read from Scoop and Chocolatey.
-- `drives`: finds USB volumes by bus. All Win32 calls live here.
+- `local`: the user's own files and folders, packed into the cache and copied like any other folder.
+- `drives`: finds USB volumes by bus. Win32 calls live here and in `clock`.
 - `state`: `state.json`, validated paths and durable writes. `files`: copies and uncached hashes. `cache`: installers kept on the PC.
 - `engine`: installs, rolls back and recovers. `session`: background jobs and what the window shows. `app`: only draws.
 
@@ -22,6 +23,11 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - `mirrors` lists other sources for files a vendor does not deliver. The vendor is tried first and the SHA256 always comes from the package catalog (winget, Scoop or Chocolatey), never from the mirror.
 - A portable version is a separate program with its own ID, so it has its own state, cache and rollback, and can be next to the installer. The ZIP and the extracted folder are separate programs too.
 - `folders`: an extracted program is moved, checked and deleted file by file, using the list in `state.json`, so other files in its folder stay. `pending.json` keeps the list too, and an interrupted move is completed or taken back. `.ini` files are created once and then belong to the user.
+- `Layout` in `state.json` says how a file ends up on the USB. `Mirror` treats every file the same, `.ini` included; `Folder` keeps the user's `.ini`. The extracted programs of stage 1 have no layout and are recognized by `feeds::archive_of`.
+- Programs without a catalog have an ID that starts with `usb-toolkit.`, which the winget index can never provide. They use format 3 of `state.json`; the other formats still work and are still written when nothing needs the newer one.
+- Every folder on the PC becomes one ZIP file whose SHA256 only depends on names and content. So the cache, the copy, the rollback and the recovery are the same as for a download.
+- A change on the USB in a local tool is work of the user. The engine refuses to overwrite it without `replaces_changes`, and an interrupted copy is discarded if the USB was edited meanwhile.
+- The path of a local tool is saved only in `selection.json` on the PC, never on the USB.
 - Chocolatey scripts are only read as text, never run.
 
 ## Conventions
