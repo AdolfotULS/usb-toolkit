@@ -105,7 +105,7 @@ impl State {
     fn validate(self) -> Result<Self> {
         let damaged = |detail: String| Err(Error::DamagedState(detail));
         if self.format != FORMAT {
-            return damaged(format!("formato {} desconocido", self.format));
+            return damaged(format!("unknown format {}", self.format));
         }
         let mut paths = HashSet::new();
         for (id, installed) in &self.programs {

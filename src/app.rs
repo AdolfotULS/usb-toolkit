@@ -157,7 +157,21 @@ fn show_actions(session: &mut Session, ui: &mut Ui) {
     for notice in session.notices() {
         ui.label(notice);
     }
+    let unfinished = if session.is_busy() { 0 } else { session.programs_to_resume().len() };
+    if unfinished > 0 {
+        ui.label(
+            "The USB drive was removed before the operation finished. Press “Resume” to continue.",
+        );
+    }
     ui.horizontal(|ui| {
+        if unfinished > 0
+            && ui
+                .button(format!("Resume ({unfinished})"))
+                .on_hover_text("Continues with the programs that were not finished")
+                .clicked()
+        {
+            session.resume();
+        }
         let (missing, outdated) =
             (session.programs_to_apply().len(), session.programs_to_update().len());
         let is_ready = !session.is_busy();

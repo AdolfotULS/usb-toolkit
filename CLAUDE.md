@@ -15,6 +15,7 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - A locked or unreadable file is an error, not a damaged file. See `files::usable_hash`.
 - The state is read again after each download: another USB can have taken the letter.
 - `inspect` can write (it recovers), so `Session` runs one USB job at a time.
+- After an interruption the app offers “Resume” but never continues by itself. An interrupted restore is not resumed, because resuming would install the latest version.
 - “Apply selection” does not update outdated programs, so it does not undo a rollback.
 - The HTTP client identifies itself as `usb-toolkit`. Do not imitate other clients to avoid a vendor's block.
 - `mirrors` lists other sources for files a vendor does not deliver. The vendor is tried first and the SHA256 always comes from the winget manifest, never from the mirror.
