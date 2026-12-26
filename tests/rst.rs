@@ -389,3 +389,50 @@ fn extracts_the_real_setups() {
         }
     }
 }
+
+fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Each folder inside `RST_DRIVERS` has what one setup extracted. It is only read:
+/// `cargo test --test rst reads_the_real_drivers -- --ignored --nocapture`
+#[test]
+#[ignore = "needs drivers of Intel that were already extracted, in the folder RST_DRIVERS"]
+fn reads_the_real_drivers() {
+    let root = PathBuf::from(env::var_os("RST_DRIVERS").expect("set RST_DRIVERS to a folder"));
+    let mut bench = Bench::new();
+    let mut majors = Vec::new();
+    for entry in fs::read_dir(&root).unwrap() {
+        let source = entry.unwrap().path();
+        println!("{}", source.display());
+        let tools = Tools {
+            // No branch has this version, so the one of the drivers is used.
+            inspect: Arc::new(|_, _| Ok("1.0.0.0".into())),
+            extract: Arc::new(move |_, folder, _| {
+                copy_folder(&source, folder);
+                Ok(0)
+            }),
+        };
+        let branch = bench.import_with(&tools, "real").unwrap();
+        let found = bench.install(bench.usb.path(), &branch).unwrap();
+        println!("  {}", branch.version);
+        for file in found.installed.release.files.keys() {
+            println!("  {file}");
+        }
+        majors.push(branch.major);
+    }
+    assert!(!majors.is_empty(), "{} has no folders", root.display());
+    let target = Target::new(bench.usb.path().into(), "exFAT".into());
+    let found = bench.engine.inspect(&target, &NEVER).unwrap();
+    assert_eq!(found.len(), majors.len());
+    assert!(found.values().all(|found| found.intact));
+}
