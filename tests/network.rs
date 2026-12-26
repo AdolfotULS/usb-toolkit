@@ -6,6 +6,7 @@ use usb_toolkit::{
     cache::Cache,
     engine::{Engine, Request, Target},
     feeds::{Feeds, ORIGINS, Origin},
+    github::{API_URL, ReleaseStore, Repository},
     http::HttpClient,
     index::{INDEX_URL, IndexStore},
     manifest::{MANIFESTS_URL, Wanted, fetch_installer},
@@ -87,4 +88,19 @@ fn programs_with_a_mirror_can_be_installed() {
             .unwrap_or_else(|error| panic!("{}: {error}", request.id));
         println!("{} {}", request.id, found.installed.release.sha256);
     }
+}
+
+#[test]
+#[ignore = "uses the internet"]
+fn a_release_of_github_has_files_with_a_digest() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = ReleaseStore::new(folder.path().join("github.json"));
+    let repository: Repository = "pbatard/rufus".parse().unwrap();
+    let (http, api) = (HttpClient::default(), API_URL.parse().unwrap());
+    let known = store.refresh(&http, &api, &repository, false).unwrap();
+    let assets = &known.latest.assets;
+    println!("{} {:?}", known.latest.version, assets);
+    let asset = assets.iter().find(|asset| asset.sha256.is_some()).unwrap();
+    http.get(&asset.url().unwrap()).unwrap();
+    assert_eq!(store.refresh(&http, &api, &repository, true).unwrap().latest, known.latest);
 }

@@ -18,16 +18,18 @@ use crate::{
     drives::{Drive, usb_drives},
     engine::{Engine, Found, Phase, Progress, Request, Status, Target, status},
     error::{Error, Result},
-    feeds::Feeds,
+    feeds::{Feeds, Published},
     files,
+    github::{self, Asset, GithubTool, Known, ReleaseStore, Repository},
+    hash::Sha256,
     http::HttpClient,
     index::{Catalog, INDEX_URL, IndexStore, Package},
     local::{self, LocalTool, Snapshot},
-    manifest::MANIFESTS_URL,
+    manifest::{Installer, MANIFESTS_URL},
     names::is_own_id,
     selection::{Selection, SelectionFile},
     starter::{Group, PROGRAMS},
-    state::Release,
+    state::{Layout, Release},
 };
 
 const SEARCH_LIMIT: usize = 30;
@@ -50,6 +52,7 @@ pub struct Sources {
     pub index_url: Url,
     pub manifests_url: Url,
     pub feeds: Feeds,
+    pub github_url: Url,
     pub drives: DriveList,
     pub drive_poll: Duration,
     pub picker: Picker,
@@ -62,6 +65,7 @@ impl Default for Sources {
             index_url: INDEX_URL.parse().expect("constant URL"),
             manifests_url: MANIFESTS_URL.parse().expect("constant URL"),
             feeds: Feeds::default(),
+            github_url: github::API_URL.parse().expect("constant URL"),
             drives: Arc::new(usb_drives),
             drive_poll: Duration::from_secs(3),
             picker: Arc::new(pick),
@@ -83,6 +87,7 @@ enum Event {
     Drives(std::io::Result<Vec<Drive>>),
     Catalog(Result<Catalog>),
     CatalogRefreshed,
+    Release(String, Result<Known>),
     Inspected(Result<BTreeMap<String, Found>>),
     Progress(String, Progress),
     Finished(String, Result<Found>),
@@ -108,6 +113,15 @@ pub struct Row {
     pub error: Option<String>,
     /// Its changes on the USB are work of the user, so replacing them has to be confirmed.
     pub needs_confirmation: bool,
+    pub release_files: Option<ReleaseFiles>,
+}
+
+/// What the user can decide about a tool published on GitHub.
+pub struct ReleaseFiles {
+    pub names: Vec<String>,
+    pub chosen: Option<String>,
+    /// Only for a ZIP file: whether it is extracted.
+    pub extract: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,13 +133,14 @@ pub enum Activity {
 enum Task {
     Package(Request),
     Local { id: String, tool: LocalTool, replaces_changes: bool },
+    Release { id: String, published: Published, folder: Option<String> },
 }
 
 impl Task {
     fn id(&self) -> &str {
         match self {
             Self::Package(request) => &request.id,
-            Self::Local { id, .. } => id,
+            Self::Local { id, .. } | Self::Release { id, .. } => id,
         }
     }
 }
@@ -140,6 +155,7 @@ struct Interrupted {
 pub struct Session {
     engine: Arc<Engine>,
     index: Arc<IndexStore>,
+    releases: Arc<ReleaseStore>,
     sources: Arc<Sources>,
     selection: Selection,
     selections_to_save: Option<Sender<Selection>>,
@@ -155,6 +171,9 @@ pub struct Session {
     errors: HashMap<String, String>,
     /// What the local tools contain on this PC, or why they could not be read.
     snapshots: HashMap<String, std::result::Result<Snapshot, String>>,
+    /// The last answer of GitHub for every tool, and why the newest query failed.
+    known_releases: HashMap<String, Known>,
+    release_errors: HashMap<String, String>,
     interrupted: Option<Interrupted>,
     index_error: Option<String>,
     usb_error: Option<Error>,
@@ -183,9 +202,15 @@ impl Session {
             // Saving now would replace a file that may still be fine.
             Err(error) => (Selection::default(), None, Some(error.to_string())),
         };
+        let releases = Arc::new(ReleaseStore::new(data_folder.join("github.json")));
+        let known_releases = selection
+            .github()
+            .filter_map(|(id, _)| Some((id.to_owned(), releases.known(id)?)))
+            .collect();
         let mut session = Self {
             engine: Arc::new(engine),
             index: Arc::new(IndexStore::new(data_folder.join("index"))),
+            releases,
             sources: Arc::new(sources),
             selection,
             selections_to_save,
@@ -200,6 +225,8 @@ impl Session {
             activities: HashMap::new(),
             errors: HashMap::new(),
             snapshots: HashMap::new(),
+            known_releases,
+            release_errors: HashMap::new(),
             interrupted: None,
             index_error: None,
             usb_error: None,
@@ -211,7 +238,7 @@ impl Session {
             is_picking: false,
         };
         session.watch_drives();
-        session.refresh_index();
+        session.refresh(false);
         session
     }
 
@@ -319,6 +346,41 @@ impl Session {
         }
     }
 
+    /// Returns whether the text was a repository.
+    pub fn add_github(&mut self, text: &str) -> bool {
+        let repository = match text.parse::<Repository>() {
+            Ok(repository) => repository,
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                return false;
+            }
+        };
+        self.notice = None;
+        self.selection.add_github(GithubTool::new(repository.clone()));
+        self.save_selection();
+        let (releases, sources) = (self.releases.clone(), self.sources.clone());
+        let events = self.events();
+        thread::spawn(move || refresh_release(&releases, &sources, &repository, false, &events));
+        true
+    }
+
+    pub fn choose_file(&mut self, id: &str, name: &str) {
+        let Some(latest) = self.known_releases.get(id).map(|known| &known.latest) else { return };
+        let asset = latest.assets.iter().find(|asset| asset.name == name);
+        if let (Some(asset), Some(tool)) = (asset, self.selection.find_github_mut(id)) {
+            tool.choose(asset, &latest.version);
+            self.errors.remove(id);
+            self.save_selection();
+        }
+    }
+
+    pub fn set_extracted(&mut self, id: &str, extract: bool) {
+        if let Some(tool) = self.selection.find_github_mut(id) {
+            tool.extract = extract;
+            self.save_selection();
+        }
+    }
+
     /// Reads the local tools that were added after the last check.
     fn scan_new_tools(&mut self) {
         if self.is_busy || self.found.is_none() {
@@ -357,6 +419,10 @@ impl Session {
             .local()
             .filter(|_| group == Group::Custom)
             .map(|(id, tool)| self.row(id, &tool.name, self.local_notices(id, tool)));
+        let github =
+            self.selection.github().filter(|_| group == Group::Custom).map(|(id, tool)| {
+                self.row(id, &tool.repository.to_string(), self.github_notices(id, tool))
+            });
         let custom = self
             .selection
             .custom()
@@ -376,7 +442,7 @@ impl Session {
                 let name = known.unwrap_or(if is_own_id(id) { folder } else { id });
                 self.row(id, name, Vec::new())
             });
-        starters.chain(custom).chain(local).chain(unlisted).collect()
+        starters.chain(custom).chain(local).chain(github).chain(unlisted).collect()
     }
 
     fn local_notices(&self, id: &str, tool: &LocalTool) -> Vec<String> {
@@ -385,11 +451,56 @@ impl Session {
         [origin].into_iter().chain(problem.cloned()).collect()
     }
 
+    fn github_notices(&self, id: &str, tool: &GithubTool) -> Vec<String> {
+        let origin = format!("Latest release of https://github.com/{}", tool.repository);
+        let known = self.known_releases.contains_key(id);
+        let outdated = self.release_errors.get(id).map(|error| {
+            let suffix = if known { " The last known release is used." } else { "" };
+            format!("{error}{suffix}")
+        });
+        let problem = known.then(|| self.release_asset(id, tool).err()).flatten();
+        let problem = problem.map(|error| error.to_string());
+        [Some(origin), outdated, problem].into_iter().flatten().collect()
+    }
+
+    /// The file to install, which always has a SHA256.
+    fn release_asset(&self, id: &str, tool: &GithubTool) -> Result<(&Known, &Asset, Sha256)> {
+        let name = || tool.repository.to_string();
+        let known = self.known_releases.get(id).ok_or_else(|| Error::UnknownRelease(name()))?;
+        let asset = tool.find(&known.latest).ok_or_else(|| Error::FileNotChosen(name()))?;
+        let hash = asset.sha256.ok_or_else(|| Error::NoDigest(asset.name.clone()))?;
+        Ok((known, asset, hash))
+    }
+
+    fn release_task(&self, id: &str, tool: &GithubTool) -> Result<Task> {
+        let (known, asset, sha256) = self.release_asset(id, tool)?;
+        let installer = Installer { url: asset.url()?, sha256, file_name: asset.name.clone() };
+        Ok(Task::Release {
+            id: id.to_owned(),
+            published: Published { version: known.latest.version.clone(), installer },
+            folder: tool.folder(asset).map(str::to_owned),
+        })
+    }
+
+    fn release_files(&self, id: &str) -> Option<ReleaseFiles> {
+        let tool = self.selection.find_github(id)?;
+        let latest = &self.known_releases.get(id)?.latest;
+        let chosen = tool.find(latest);
+        Some(ReleaseFiles {
+            names: latest.assets.iter().map(|asset| asset.name.clone()).collect(),
+            chosen: chosen.map(|asset| asset.name.clone()),
+            extract: chosen.filter(|asset| asset.is_zip()).map(|_| tool.extract),
+        })
+    }
+
     fn row(&self, id: &str, name: &str, notices: Vec<String>) -> Row {
         let found = self.found_program(id);
         let latest = self.latest(id);
         let status = self.found.as_ref().map(|_| match found {
             Some(found) if local::is_local(id) => self.local_status(id, found),
+            Some(found) if let Some(tool) = self.selection.find_github(id) => {
+                self.release_status(id, tool, found)
+            }
             found => status(found, latest),
         });
         let previous = found
@@ -409,6 +520,7 @@ impl Session {
             previous: previous.map(|release| release.version.clone()),
             activity: self.activities.get(id).copied(),
             error: self.errors.get(id).cloned(),
+            release_files: self.release_files(id),
         }
     }
 
@@ -428,7 +540,26 @@ impl Session {
         }
     }
 
+    /// Tags have no common format and a file can be published again, so only the content decides.
+    fn release_status(&self, id: &str, tool: &GithubTool, found: &Found) -> Status {
+        let installed = &found.installed.release;
+        match self.release_asset(id, tool) {
+            _ if !found.intact => Status::Modified,
+            Ok((_, asset, hash))
+                if installed.sha256 == hash
+                    && (installed.layout == Layout::Folder) == tool.folder(asset).is_some() =>
+            {
+                Status::UpToDate
+            }
+            Ok(_) => Status::Outdated,
+            Err(_) => Status::Unknown,
+        }
+    }
+
     fn latest(&self, id: &str) -> Option<&str> {
+        if self.selection.find_github(id).is_some() {
+            return self.known_releases.get(id).map(|known| known.latest.version.as_str());
+        }
         if local::is_local(id) {
             let snapshot = self.snapshots.get(id)?.as_ref().ok()?;
             let installed = self.found_program(id).map(|found| &found.installed.release);
@@ -507,6 +638,11 @@ impl Session {
         for (id, group) in programs {
             if let Some(tool) = self.selection.find_local(&id).cloned() {
                 tasks.push(Task::Local { id, tool, replaces_changes: false });
+            } else if let Some(tool) = self.selection.find_github(&id) {
+                match self.release_task(&id, tool) {
+                    Ok(task) => tasks.push(task),
+                    Err(error) => _ = self.errors.insert(id, error.to_string()),
+                }
             } else if let Some(version) = self.latest(&id).map(str::to_owned) {
                 tasks.push(Task::Package(Request { id, version, group }));
             } else {
@@ -582,17 +718,28 @@ impl Session {
     }
 
     pub fn refresh_index(&mut self) {
+        self.refresh(true);
+    }
+
+    /// Without `is_forced`, GitHub is not asked again about what it answered a moment ago.
+    fn refresh(&mut self, is_forced: bool) {
         if self.is_refreshing {
             return;
         }
         self.is_refreshing = true;
         let needs_cached = self.catalog.is_none();
         let (index, sources) = (self.index.clone(), self.sources.clone());
+        let releases = self.releases.clone();
+        let repositories: Vec<_> =
+            self.selection.github().map(|(_, tool)| tool.repository.clone()).collect();
         let events = self.events();
         thread::spawn(move || {
             let events = EndsWith { events, last: Some(Event::CatalogRefreshed) };
             if needs_cached && let Ok(catalog) = index.load() {
                 events.send(Event::Catalog(Ok(catalog)));
+            }
+            for repository in &repositories {
+                refresh_release(&releases, &sources, repository, is_forced, &events);
             }
             let refreshed = index.refresh(&sources.http, &sources.index_url);
             let is_online = refreshed.is_ok();
@@ -663,6 +810,13 @@ impl Session {
             }
             Event::Catalog(Err(error)) => self.index_error = Some(error.to_string()),
             Event::CatalogRefreshed => self.is_refreshing = false,
+            Event::Release(id, Ok(known)) => {
+                self.release_errors.remove(&id);
+                self.known_releases.insert(id, known);
+            }
+            Event::Release(id, Err(error)) => {
+                self.release_errors.insert(id, error.to_string());
+            }
             Event::Inspected(Ok(found)) => self.found = Some(found),
             Event::Inspected(Err(Error::Cancelled)) => {
                 self.drive = None;
@@ -759,6 +913,17 @@ impl Session {
     }
 }
 
+fn refresh_release(
+    releases: &ReleaseStore,
+    sources: &Sources,
+    repository: &Repository,
+    is_forced: bool,
+    events: &Events,
+) {
+    let known = releases.refresh(&sources.http, &sources.github_url, repository, is_forced);
+    events.send(Event::Release(repository.id(), known));
+}
+
 fn save_in_background(file: SelectionFile, events: Events) -> Sender<Selection> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -823,6 +988,12 @@ impl Job {
             Task::Package(request) => {
                 self.run_program(request.id.clone(), |target, report, cancel| {
                     self.engine.install(target, &request, report, cancel)
+                });
+            }
+            Task::Release { id, published, folder } => {
+                self.run_program(id.clone(), |target, report, cancel| {
+                    let folder = folder.as_deref();
+                    self.engine.install_release(target, &id, &published, folder, report, cancel)
                 });
             }
             Task::Local { id, tool, replaces_changes } => {
