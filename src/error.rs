@@ -1,4 +1,6 @@
-use std::{fmt::Display, io, path::Path};
+use std::{fmt::Display, io, path::Path, time::SystemTime};
+
+use crate::clock::local_time;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -125,6 +127,29 @@ pub enum Error {
     InvalidSource { path: String, detail: String },
     #[error("The USB drive was removed before the operation finished. Reconnect it and try again.")]
     UsbRemoved,
+    #[error(
+        "{host} only accepts some queries per hour and that limit was reached. Try again after {}.",
+        local_time(*retry_at)
+    )]
+    RateLimited { host: String, retry_at: SystemTime },
+    #[error(
+        "“{0}” is not a GitHub repository. Write it as owner/repo or paste its address, like https://github.com/owner/repo."
+    )]
+    InvalidRepository(String),
+    #[error(
+        "{0} does not exist, is private or has no stable release with files. Check its name; only public repositories that publish releases can be used."
+    )]
+    NoRelease(String),
+    #[error(
+        "The latest release of {0} is not known yet. Connect to the internet and click “Refresh index”."
+    )]
+    UnknownRelease(String),
+    #[error("The file to use from {0} is not clear in its latest release. Choose one in its row.")]
+    FileNotChosen(String),
+    #[error(
+        "GitHub does not publish the SHA256 of {0}, so it cannot be checked and will not be installed. Choose another file or wait for a newer release."
+    )]
+    NoDigest(String),
     #[error("{0} is not in the program index. Refresh the index or unselect the program.")]
     NotInIndex(String),
     #[error(

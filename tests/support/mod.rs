@@ -18,6 +18,8 @@ pub enum Reply {
     WebPage,
     Redirect(String),
     Status(u16),
+    /// The queries of the hour ran out until this moment, in seconds since 1970.
+    Limited(u64),
 }
 
 type Routes = Arc<Mutex<HashMap<String, Reply>>>;
@@ -91,6 +93,10 @@ fn answer(
         }
         Reply::Redirect(target) => (302, format!("Location: {target}\r\n"), 0, Vec::new()),
         Reply::Status(status) => (status, String::new(), 0, Vec::new()),
+        Reply::Limited(reset) => {
+            let header = format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n");
+            (403, header, 0, Vec::new())
+        }
     };
     write!(
         stream,

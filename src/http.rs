@@ -1,7 +1,7 @@
 use std::{
     io::{self, Read, Write},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use sha2::Digest;
@@ -98,7 +98,12 @@ impl HttpClient {
                     url = self.redirect_target(&url, &target)?;
                 }
                 _ => {
-                    return Err(Error::HttpStatus { host: host_of(&url), status: status.as_u16() });
+                    let host = host_of(&url);
+                    let is_refused = matches!(status.as_u16(), 403 | 429);
+                    return Err(match retry_time(response.headers()).filter(|_| is_refused) {
+                        Some(retry_at) => Error::RateLimited { host, retry_at },
+                        None => Error::HttpStatus { host, status: status.as_u16() },
+                    });
                 }
             }
         }
@@ -186,6 +191,16 @@ impl Download {
         }
         Ok(Sha256::from(<[u8; 32]>::from(hasher.finalize())))
     }
+}
+
+/// When a server that limits the number of queries accepts them again.
+fn retry_time(headers: &HeaderMap) -> Option<SystemTime> {
+    let number = |name| headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+    if let Some(wait) = number("retry-after") {
+        return SystemTime::now().checked_add(Duration::from_secs(wait));
+    }
+    let reset = number("x-ratelimit-reset").filter(|_| number("x-ratelimit-remaining") == Some(0));
+    UNIX_EPOCH.checked_add(Duration::from_secs(reset?))
 }
 
 fn location(headers: &HeaderMap) -> Option<String> {

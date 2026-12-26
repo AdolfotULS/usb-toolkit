@@ -9,7 +9,7 @@ use crate::{
     drives::Drive,
     engine::{Phase, Progress, Status},
     error::{Error, size_text},
-    session::{Activity, Pick, Row, Session},
+    session::{Activity, Pick, ReleaseFiles, Row, Session},
     starter::Group,
 };
 
@@ -27,6 +27,7 @@ pub enum App {
 #[derive(Default)]
 pub struct View {
     query: String,
+    repository: String,
     confirming: Option<Confirmation>,
 }
 
@@ -75,6 +76,7 @@ fn show(session: &mut Session, view: &mut View, ui: &mut Ui) {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             show_search(session, &mut view.query, ui);
             show_local_buttons(session, ui);
+            show_repository(session, &mut view.repository, ui);
             for group in Group::ALL {
                 show_group(session, view, group, ui);
             }
@@ -280,6 +282,28 @@ fn show_local_buttons(session: &mut Session, ui: &mut Ui) {
     });
 }
 
+fn show_repository(session: &mut Session, repository: &mut String, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        let label = ui.label("Add from GitHub");
+        let hint = "owner/repo or its address";
+        let field = TextEdit::singleline(repository)
+            .hint_text(hint)
+            .desired_width(ui.available_width() - ACTION_WIDTH);
+        let response = ui.add(field).labelled_by(label.id);
+        let is_confirmed =
+            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let button = ui.add_enabled(!repository.trim().is_empty(), Button::new("Add release"));
+        let is_clicked =
+            button.on_hover_text("Its latest stable release is copied to Tools\\Custom").clicked();
+        if (is_clicked || is_confirmed)
+            && !repository.trim().is_empty()
+            && session.add_github(repository)
+        {
+            repository.clear();
+        }
+    });
+}
+
 fn show_group(session: &mut Session, view: &mut View, group: Group, ui: &mut Ui) {
     let rows = session.rows(group);
     if rows.is_empty() {
@@ -321,11 +345,48 @@ fn show_row(session: &mut Session, view: &mut View, row: &Row, ui: &mut Ui) {
     for notice in &row.notices {
         ui.label(notice);
     }
+    if let Some(files) = &row.release_files {
+        show_release_files(session, row, files, ui);
+    }
     if let Some(error) = &row.error {
         show_error(error, ui);
     }
     if row.needs_confirmation {
         show_changes(session, view, row, ui);
+    }
+}
+
+fn show_release_files(session: &mut Session, row: &Row, files: &ReleaseFiles, ui: &mut Ui) {
+    let mut chosen = None;
+    ui.add_enabled_ui(!session.is_busy(), |ui| {
+        ui.horizontal(|ui| {
+            if files.names.len() > 1 || files.chosen.is_none() {
+                let label = ui.label("File");
+                ComboBox::from_id_salt(("file", &row.id))
+                    .selected_text(files.chosen.as_deref().unwrap_or("Choose a file"))
+                    .width(ui.available_width() - ACTION_WIDTH)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for name in &files.names {
+                            let is_chosen = files.chosen.as_ref() == Some(name);
+                            if ui.selectable_label(is_chosen, name).clicked() {
+                                chosen = Some(name.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+            }
+            if let Some(mut extract) = files.extract {
+                let hint = "Copies what the ZIP file contains instead of the ZIP file";
+                if ui.checkbox(&mut extract, "Extract").on_hover_text(hint).changed() {
+                    session.set_extracted(&row.id, extract);
+                }
+            }
+        });
+    });
+    if let Some(name) = chosen {
+        session.choose_file(&row.id, &name);
     }
 }
 

@@ -10,6 +10,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     error::{Error, Result},
+    github::GithubTool,
     local::LocalTool,
     names::is_valid_package_id,
     starter::PROGRAMS,
@@ -23,6 +24,8 @@ pub struct Selection {
     custom: BTreeMap<String, CustomProgram>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     local: BTreeMap<String, LocalTool>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    github: BTreeMap<String, GithubTool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +42,9 @@ impl Selection {
         if let Some(tool) = self.local.get(id) {
             return tool.selected;
         }
+        if let Some(tool) = self.github.get(id) {
+            return tool.selected;
+        }
         let initial = PROGRAMS.iter().any(|program| program.id == id && program.selected);
         self.changed.get(id).copied().unwrap_or(initial)
     }
@@ -48,15 +54,15 @@ impl Selection {
             program.selected = selected;
         } else if let Some(tool) = self.local.get_mut(id) {
             tool.selected = selected;
+        } else if let Some(tool) = self.github.get_mut(id) {
+            tool.selected = selected;
         } else {
             self.changed.insert(id.to_owned(), selected);
         }
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.custom.contains_key(id)
-            || self.local.contains_key(id)
-            || PROGRAMS.iter().any(|program| program.id == id)
+        self.is_custom(id) || PROGRAMS.iter().any(|program| program.id == id)
     }
 
     pub fn add(&mut self, id: &str, name: &str) {
@@ -69,11 +75,12 @@ impl Selection {
     pub fn remove(&mut self, id: &str) {
         self.custom.remove(id);
         self.local.remove(id);
+        self.github.remove(id);
     }
 
     /// Whether the user added it, so it can be removed from the list.
     pub fn is_custom(&self, id: &str) -> bool {
-        self.custom.contains_key(id) || self.local.contains_key(id)
+        self.custom.contains_key(id) || self.local.contains_key(id) || self.github.contains_key(id)
     }
 
     /// Fails when another tool has the same folder on the USB.
@@ -98,6 +105,22 @@ impl Selection {
 
     pub fn find_local(&self, id: &str) -> Option<&LocalTool> {
         self.local.get(id)
+    }
+
+    pub fn add_github(&mut self, tool: GithubTool) {
+        self.github.entry(tool.repository.id()).or_insert(tool);
+    }
+
+    pub fn github(&self) -> impl Iterator<Item = (&str, &GithubTool)> {
+        self.github.iter().map(|(id, tool)| (id.as_str(), tool))
+    }
+
+    pub fn find_github(&self, id: &str) -> Option<&GithubTool> {
+        self.github.get(id)
+    }
+
+    pub fn find_github_mut(&mut self, id: &str) -> Option<&mut GithubTool> {
+        self.github.get_mut(id)
     }
 
     pub fn custom(&self) -> impl Iterator<Item = (&str, &CustomProgram)> {
@@ -128,6 +151,7 @@ impl SelectionFile {
         };
         selection.custom.retain(|id, _| is_valid_package_id(id));
         selection.local.retain(|id, tool| tool.is_valid(id));
+        selection.github.retain(|id, tool| tool.repository.id() == *id);
         Ok(selection)
     }
 

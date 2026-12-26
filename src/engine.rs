@@ -150,6 +150,15 @@ pub struct Request {
     pub group: Group,
 }
 
+struct Order<'a> {
+    id: &'a str,
+    group: Group,
+    published: &'a Published,
+    /// Where it is extracted.
+    folder: Option<&'a str>,
+    layout: Layout,
+}
+
 /// Written before the final rename, so an interrupted replacement can be completed later.
 #[derive(Serialize, Deserialize)]
 struct Pending {
@@ -162,6 +171,7 @@ fn is_source_failure(error: &Error) -> bool {
     matches!(
         error,
         Error::HttpStatus { .. }
+            | Error::RateLimited { .. }
             | Error::Network { .. }
             | Error::IncompleteDownload { .. }
             | Error::WebPage { .. }
@@ -237,28 +247,63 @@ impl Engine {
     ) -> Result<Found> {
         let id = &request.id;
         target.check_connected()?;
-        let store = target.store();
-        let state = target.explain(load_recovered(&store, cancel))?;
+        let state = target.explain(load_recovered(&target.store(), cancel))?;
         report(Progress { phase: Phase::ReadingManifest, done: 0, total: None });
         let published = self.fetch(id, &request.version)?;
         files::check_cancelled(cancel)?;
         let (_, folder) = feeds::archive_of(id);
+        let placed = self.install_published(
+            target,
+            &state,
+            Order { id, group: request.group, published: &published, folder, layout: Layout::File },
+            report,
+            cancel,
+        );
+        target.explain(placed)
+    }
+
+    /// The release was already read, so this does not spend another query. With a folder, the file
+    /// is extracted there.
+    pub fn install_release(
+        &self,
+        target: &Target,
+        id: &str,
+        published: &Published,
+        folder: Option<&str>,
+        report: Report,
+        cancel: &AtomicBool,
+    ) -> Result<Found> {
+        target.check_connected()?;
+        let state = target.explain(load_recovered(&target.store(), cancel))?;
+        let layout = if folder.is_some() { Layout::Folder } else { Layout::File };
+        let order = Order { id, group: Group::Custom, published, folder, layout };
+        target.explain(self.install_published(target, &state, order, report, cancel))
+    }
+
+    fn install_published(
+        &self,
+        target: &Target,
+        state: &State,
+        Order { id, group, published, folder, layout }: Order,
+        report: Report,
+        cancel: &AtomicBool,
+    ) -> Result<Found> {
         let file_name = folder.unwrap_or(&published.installer.file_name);
         let release = Release {
             version: published.version.clone(),
-            path: destination(&state, id, request.group, file_name)?,
+            path: destination(state, id, group, file_name)?,
             sha256: published.installer.sha256,
             files: BTreeMap::new(),
-            layout: Layout::File,
+            layout,
         };
         if folder.is_none() {
-            check_ownership(&store, &state, id, &release, cancel)?;
+            check_ownership(&target.store(), state, id, &release, cancel)?;
         }
         let source = match self.cache.find(id, release.sha256, cancel)? {
             Some(source) => source,
-            None => self.download(target, id, &published, report, cancel)?,
+            None => self.download(target, id, published, report, cancel)?,
         };
-        target.explain(self.place(target, id, release, &source, false, report, cancel))
+        self.place(target, id, release, &source, false, report, cancel)
     }
 
     /// `replaces_changes` is the confirmation of the user to lose what changed on the USB.
@@ -714,8 +759,11 @@ fn remove_partials(store: &Store) {
 }
 
 fn destination(state: &State, id: &str, group: Group, file_name: &str) -> Result<ToolPath> {
-    let (stem, extension) = file_name.rsplit_once('.').unwrap_or((file_name, "exe"));
-    [file_name.to_owned(), format!("{stem} ({id}).{extension}")]
+    let with_id = match file_name.rsplit_once('.') {
+        Some((stem, extension)) => format!("{stem} ({id}).{extension}"),
+        None => format!("{file_name} ({id})"),
+    };
+    [file_name.to_owned(), with_id]
         .into_iter()
         .filter(|name| is_safe_file_name(name))
         .map(|file_name| ToolPath { group, file_name })

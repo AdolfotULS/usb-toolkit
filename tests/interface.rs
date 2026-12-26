@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use egui_kittest::{Harness, kittest::Queryable};
@@ -17,9 +17,10 @@ use usb_toolkit::{
     drives::Drive,
     engine::Status,
     feeds::{Feeds, ORIGINS},
+    github::Repository,
     hash::Sha256,
     http::HttpClient,
-    session::{Session, Sources},
+    session::{Row, Session, Sources},
     starter::{Group, PROGRAMS},
 };
 
@@ -116,6 +117,7 @@ impl Bench {
                 scoop: self.server.url("scoop/"),
                 chocolatey: self.server.url("chocolatey/"),
             },
+            github_url: self.server.url("github/"),
             drives: Arc::new(move || match drives.lock().unwrap().clone() {
                 drives if drives.iter().any(|drive| drive.serial == BROKEN) => {
                     Err(std::io::Error::other("no response"))
@@ -563,6 +565,214 @@ fn the_window_adds_a_folder_chosen_by_the_user() {
     window.get_by_label("Folder…").click();
     window.step();
     wait_for_label(&mut window, "Picked");
+}
+
+const REPOSITORY: &str = "someone/tool";
+
+/// Files as (name, content, whether GitHub publishes its SHA256).
+fn publish_release(bench: &Bench, tag: &str, files: &[(&str, &[u8], bool)]) {
+    let assets = files.iter().map(|(name, content, has_digest)| {
+        let hash: Sha256 = <[u8; 32]>::from(sha2::Sha256::digest(content)).into();
+        let path = format!("download/{tag}/{name}");
+        bench.server.set(&path, Reply::File(content.to_vec()));
+        serde_json::json!({
+            "name": name,
+            "size": content.len(),
+            "state": "uploaded",
+            "browser_download_url": bench.server.url(&path).as_str(),
+            "digest": has_digest.then(|| format!("sha256:{hash}")),
+        })
+    });
+    let release = serde_json::json!({ "tag_name": tag, "assets": assets.collect::<Vec<_>>() });
+    bench.server.set(LATEST, Reply::File(release.to_string().into()));
+}
+
+const LATEST: &str = "github/repos/someone/tool/releases/latest";
+
+fn add_release(session: &mut Session, text: &str) -> String {
+    assert!(session.add_github(text));
+    let id = REPOSITORY.parse::<Repository>().unwrap().id();
+    wait_for_row(session, &id, |row| row.notices.len() > 1 || row.latest.is_some());
+    id
+}
+
+/// It is saved in the background.
+fn wait_for_selection(bench: &Bench, id: &str) {
+    let start = Instant::now();
+    let is_saved = || {
+        fs::read_to_string(bench.pc.path().join("selection.json"))
+            .is_ok_and(|selection| selection.contains(id))
+    };
+    while !is_saved() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the selection was never saved");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn row_of(session: &Session, id: &str) -> Row {
+    session.rows(Group::Custom).into_iter().find(|row| row.id == id).unwrap()
+}
+
+fn wait_for_row(session: &mut Session, id: &str, condition: impl Fn(&Row) -> bool) {
+    wait(session, |session| condition(&row_of(session, id)));
+}
+
+fn refresh(session: &mut Session) {
+    session.refresh_index();
+    wait(session, |session| !session.is_refreshing());
+}
+
+fn update(session: &mut Session, id: &str) {
+    assert_eq!(session.programs_to_update(), [(id.to_owned(), Group::Custom)]);
+    session.update_all();
+    finish(session);
+    assert_eq!(status_of(session, id), (Some(Status::UpToDate), None));
+}
+
+fn install_only(session: &mut Session, id: &str) {
+    for program in PROGRAMS {
+        session.set_selected(program.id, false);
+    }
+    assert_eq!(session.programs_to_apply(), [(id.to_owned(), Group::Custom)]);
+    session.apply();
+    finish(session);
+}
+
+#[test]
+fn a_release_is_chosen_once_updated_and_restored() {
+    let bench = Bench::new();
+    let custom = bench.usb.path().join("Tools/Custom");
+    publish_release(&bench, "v1.0", &[("tool-1.0.exe", b"1", true), ("tool-1.0.txt", b"t", true)]);
+    let mut session = bench.open_ready();
+    let id = add_release(&mut session, "https://github.com/someone/tool/releases");
+    assert!(row_of(&session, &id).notices.iter().any(|notice| notice.contains("Choose one")));
+    install_only(&mut session, &id);
+    assert!(status_of(&session, &id).1.unwrap().contains("Choose one"));
+    session.choose_file(&id, "tool-1.0.exe");
+    session.apply();
+    finish(&mut session);
+    assert_eq!(status_of(&session, &id), (Some(Status::UpToDate), None));
+    assert_eq!(fs::read(custom.join("tool-1.0.exe")).unwrap(), b"1");
+
+    publish_release(&bench, "v1.1", &[("tool-1.1.txt", b"t", true), ("tool-1.1.exe", b"2", true)]);
+    refresh(&mut session);
+    update(&mut session, &id);
+    assert_eq!(fs::read(custom.join("tool-1.1.exe")).unwrap(), b"2");
+    assert!(!custom.join("tool-1.0.exe").exists());
+    session.roll_back(&id, false);
+    finish(&mut session);
+    assert_eq!(fs::read(custom.join("tool-1.0.exe")).unwrap(), b"1");
+    assert_eq!(status_of(&session, &id).0, Some(Status::Outdated));
+
+    publish_release(&bench, "v2", &[("a.exe", b"a", true), ("b.exe", b"b", true)]);
+    refresh(&mut session);
+    assert_eq!(status_of(&session, &id).0, Some(Status::Unknown), "it has to be chosen again");
+    assert!(session.programs_to_update().is_empty());
+}
+
+#[test]
+fn a_zip_file_can_be_extracted_and_the_opposite() {
+    let bench = Bench::new();
+    let custom = bench.usb.path().join("Tools/Custom");
+    let zip = |content: &[u8]| {
+        zip_entries(&[("tool-x/tool.exe", content), ("tool-x/tool.ini", b"default")])
+    };
+    publish_release(&bench, "v1", &[("tool.zip", &zip(b"1"), true)]);
+    let mut session = bench.open_ready();
+    let id = add_release(&mut session, REPOSITORY);
+    install_only(&mut session, &id);
+    assert!(custom.join("tool.zip").exists());
+
+    session.set_extracted(&id, true);
+    update(&mut session, &id);
+    assert_eq!(fs::read(custom.join("tool/tool.exe")).unwrap(), b"1");
+    assert!(!custom.join("tool.zip").exists());
+    fs::write(custom.join("tool/tool.ini"), "mine").unwrap();
+    publish_release(&bench, "v2", &[("tool.zip", &zip(b"2"), true)]);
+    refresh(&mut session);
+    update(&mut session, &id);
+    assert_eq!(fs::read(custom.join("tool/tool.exe")).unwrap(), b"2");
+    assert_eq!(fs::read(custom.join("tool/tool.ini")).unwrap(), b"mine");
+
+    session.set_extracted(&id, false);
+    update(&mut session, &id);
+    assert!(custom.join("tool.zip").exists() && !custom.join("tool/tool.exe").exists());
+}
+
+#[test]
+fn a_release_without_a_digest_or_with_other_content_is_not_installed() {
+    let bench = Bench::new();
+    publish_release(&bench, "v1", &[("tool.exe", b"1", false)]);
+    let mut session = bench.open_ready();
+    let id = add_release(&mut session, REPOSITORY);
+    install_only(&mut session, &id);
+    let (status, error) = status_of(&session, &id);
+    assert_eq!(status, Some(Status::NotInstalled));
+    assert!(error.unwrap().contains("does not publish the SHA256"));
+
+    publish_release(&bench, "v1", &[("tool.exe", b"1", true)]);
+    bench.server.set("download/v1/tool.exe", Reply::File(b"other".to_vec()));
+    refresh(&mut session);
+    session.apply();
+    finish(&mut session);
+    assert!(status_of(&session, &id).1.unwrap().contains("does not match"));
+    assert!(!bench.usb.path().join("Tools/Custom/tool.exe").exists());
+}
+
+#[test]
+fn the_limit_of_queries_keeps_the_last_release() {
+    let bench = Bench::new();
+    publish_release(&bench, "v1", &[("tool.exe", b"1", true)]);
+    let mut session = bench.open_ready();
+    let id = add_release(&mut session, REPOSITORY);
+    assert_eq!(bench.server.requests(LATEST), 1);
+    drop(session);
+    wait_for_selection(&bench, &id);
+    let mut session = bench.open_ready();
+    assert_eq!(bench.server.requests(LATEST), 1, "a recent answer is used again");
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    bench.server.set(LATEST, Reply::Limited(now + 1800));
+    refresh(&mut session);
+    let notice = row_of(&session, &id).notices.join(" ");
+    assert!(notice.contains("Try again after") && notice.contains("last known"), "{notice}");
+    refresh(&mut session);
+    assert_eq!(bench.server.requests(LATEST), 2, "it does not insist before the limit ends");
+    install_only(&mut session, &id);
+    assert_eq!(status_of(&session, &id), (Some(Status::UpToDate), None));
+
+    drop(session);
+    let mut session = bench.open_ready();
+    refresh(&mut session);
+    assert_eq!(bench.server.requests(LATEST), 2, "restarting does not forget the limit");
+}
+
+#[test]
+fn explains_a_repository_that_cannot_be_used() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    assert!(!session.add_github("https://example.com/a/b"));
+    assert!(session.notices().any(|notice| notice.contains("owner/repo")));
+    let id = add_release(&mut session, REPOSITORY);
+    assert!(row_of(&session, &id).notices.iter().any(|notice| notice.contains("is private")));
+    session.remove_program(&id);
+    assert!(!session.is_listed(&id));
+}
+
+#[test]
+fn the_window_adds_a_repository() {
+    let bench = Bench::new();
+    publish_release(&bench, "v1", &[("tool.zip", b"1", true), ("tool.exe", b"1", true)]);
+    let mut window = window(bench.open_ready());
+    window.step();
+    window.get_by_label("Add from GitHub").focus();
+    window.step();
+    window.get_by_label("Add from GitHub").type_text(REPOSITORY);
+    window.step();
+    window.get_by_label("Add release").click();
+    window.step();
+    wait_for_label(&mut window, REPOSITORY);
+    wait_for_label(&mut window, "File");
 }
 
 fn window(session: Session) -> Harness<'static, App> {

@@ -7,6 +7,7 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - `http`, `index`, `manifest`, `version`: read the winget index and choose an installer.
 - `feeds`: programs that winget does not describe (portable versions and AMD), read from Scoop and Chocolatey.
 - `local`: the user's own files and folders, packed into the cache and copied like any other folder.
+- `github`: the latest stable release of a public repository and which of its files the user chose.
 - `drives`: finds USB volumes by bus. Win32 calls live here and in `clock`.
 - `state`: `state.json`, validated paths and durable writes. `files`: copies and uncached hashes. `cache`: installers kept on the PC.
 - `engine`: installs, rolls back and recovers. `session`: background jobs and what the window shows. `app`: only draws.
@@ -29,6 +30,10 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - A change on the USB in a local tool is work of the user. The engine refuses to overwrite it without `replaces_changes`, and an interrupted copy is discarded if the USB was edited meanwhile.
 - A registered file that has to become a folder, or the opposite, is deleted before the moves, only while its content is the copied one. `Obstructed` protects everything else. The cut is safe because `pending.json` and the partial copy are already complete.
 - The path of a local tool is saved only in `selection.json` on the PC, never on the USB.
+- In `github` the SHA256 and the file both come from GitHub. It protects against a damaged download, not against a compromised account. Without a `digest` nothing is installed.
+- GitHub allows 60 queries per hour: one per tool, kept in `github.json`. A recent answer is used again except on “Refresh index”, installing never asks again, and after the limit nothing is asked until the time that GitHub gives.
+- The chosen file is remembered as a name with a mark in place of the version. When no file matches exactly, the user chooses again: a guess could install the file of another platform, and `win10` is never taken for version 1.0.
+- Release tags have no common format, so the status compares the SHA256 and the layout, not the version.
 - Chocolatey scripts are only read as text, never run.
 
 ## Conventions

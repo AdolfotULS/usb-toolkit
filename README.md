@@ -39,6 +39,16 @@ Con **File…** o **Folder…** agregas un archivo o una carpeta de tu PC. Se co
 
 La ruta del original se guarda solo en el PC. La versión que se muestra es la fecha del archivo más reciente. Cada versión guardada ocupa en la caché del PC lo mismo que la carpeta. Si dos PC tienen una herramienta con el mismo nombre, para la app es la misma: cada uno copia su contenido.
 
+### Herramientas de GitHub
+
+En **Add from GitHub** escribe `owner/repo` o pega la dirección del repositorio. La app copia su última versión estable en `Tools\Custom`:
+
+- Solo admite repositorios públicos que publiquen Releases.
+- Si la versión trae varios archivos, elige uno en su fila. La app recuerda la elección aunque el nombre incluya la versión. Si ningún archivo nuevo coincide con ella, te pide elegir otra vez en lugar de adivinar.
+- Un ZIP se puede copiar tal cual o marcar **Extract** para extraerlo en su propia carpeta. Los `.ini` de esa carpeta se conservan al actualizar.
+- Si GitHub no publica el SHA256 del archivo, no se instala.
+- GitHub admite 60 consultas por hora sin cuenta. Al alcanzar el límite, la app usa el último dato e indica desde qué hora puedes reintentar.
+
 | Estado | Significado |
 | --- | --- |
 | Not installed | No está en el USB |
@@ -66,13 +76,16 @@ La caché conserva hasta tres versiones por programa. Se puede borrar con la app
 
 ## De dónde salen los datos
 
-La versión y el SHA256 vienen siempre de un catálogo público, nunca del servidor que entrega el archivo:
+La versión y el SHA256 vienen de un catálogo público y no del servidor que entrega el archivo, salvo en las herramientas de GitHub:
 
 | Programas | Catálogo |
 | --- | --- |
 | La mayoría, y las portables de SumatraPDF y VLC | winget |
 | Portables de CPU-Z, HWiNFO y Display Driver Uninstaller | Scoop (Extras) |
 | AMD Adrenalin | Chocolatey |
+| Las que agregas desde GitHub | GitHub Releases |
+
+En las herramientas de GitHub, el archivo y su SHA256 vienen del mismo sitio. La verificación detecta una descarga dañada, pero no un archivo publicado por alguien que tomó control de la cuenta. Agrega solo repositorios en los que confíes.
 
 La dirección de descarga también la indica el catálogo. Suele ser la del fabricante; HWiNFO, por ejemplo, se descarga de `sac.sk`.
 
@@ -109,7 +122,7 @@ cargo test
 cargo build --release
 ```
 
-Las pruebas de red validan los catálogos de todos los programas iniciales y las fuentes alternativas, salvo la descarga completa de AMD:
+Las pruebas de red validan los catálogos de todos los programas iniciales, una release de GitHub y las fuentes alternativas, salvo la descarga completa de AMD:
 
 ```powershell
 cargo test --test network -- --ignored
@@ -117,7 +130,7 @@ cargo test --test network -- --ignored
 
 ## Próximas etapas
 
-- **Etapa 2:** importación asistida de Intel RST y herramientas propias publicadas en Releases.
+- **Etapa 2:** importación asistida de Intel RST.
 - **Etapa 3:** autoactualización de la app y actualización opcional de Ventoy.
 
 ## Licencia
