@@ -500,6 +500,10 @@ fn a_folder_with_files_of_the_user_is_never_replaced_by_a_file() {
         assert!(bench.found().intact);
         bench.assert_nothing_pending();
     }
+    fs::remove_file(bench.copied("old/notes.txt")).unwrap();
+    fs::create_dir(bench.copied("old/empty")).unwrap();
+    assert!(matches!(bench.install(), Err(Error::Obstructed(_))));
+    assert!(bench.copied("old/empty").exists());
 }
 
 #[test]

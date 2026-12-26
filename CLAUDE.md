@@ -27,6 +27,7 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - Programs without a catalog have an ID that starts with `usb-toolkit.`, which the winget index can never provide. They use format 3 of `state.json`; the other formats still work and are still written when nothing needs the newer one.
 - Every folder on the PC becomes one ZIP file whose SHA256 only depends on names and content. So the cache, the copy, the rollback and the recovery are the same as for a download.
 - A change on the USB in a local tool is work of the user. The engine refuses to overwrite it without `replaces_changes`, and an interrupted copy is discarded if the USB was edited meanwhile.
+- A registered file that has to become a folder, or the opposite, is deleted before the moves, only while its content is the copied one. `Obstructed` protects everything else. The cut is safe because `pending.json` and the partial copy are already complete.
 - The path of a local tool is saved only in `selection.json` on the PC, never on the USB.
 - Chocolatey scripts are only read as text, never run.
 

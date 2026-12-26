@@ -314,6 +314,10 @@ pub fn obstruction(
         let inner = path.strip_prefix(folder).unwrap_or(path);
         inner.to_string_lossy().replace('\\', "/").to_uppercase()
     };
+    let has_obstacles = |key: &str| {
+        let inside = format!("{key}/");
+        obstacles.keys().any(|key| key.starts_with(&inside))
+    };
     let is_obstacle = |path: &Path| match obstacles.get(&key_of(path)) {
         Some(hash) => Ok(files::usable_hash(path, cancel)? == Some(*hash)),
         None => Ok(false),
@@ -334,35 +338,32 @@ pub fn obstruction(
         let Some(metadata) = metadata(&target)?.filter(|metadata| !metadata.is_file()) else {
             continue;
         };
-        let inside = format!("{}/", path.key());
-        let had_files = obstacles.keys().any(|key| key.starts_with(&inside));
-        if !metadata.is_dir() || !had_files || !contains_only(&target, &is_obstacle)? {
+        let is_expected = |path: &Path, is_folder| {
+            if is_folder { Ok(has_obstacles(&key_of(path))) } else { is_obstacle(path) }
+        };
+        if !metadata.is_dir()
+            || !has_obstacles(&path.key())
+            || !contains_only(&target, &is_expected)?
+        {
             return Ok(Some(path.to_string()));
         }
     }
     Ok(None)
 }
 
-fn contains_only(folder: &Path, is_expected: &impl Fn(&Path) -> Result<bool>) -> Result<bool> {
+fn contains_only(
+    folder: &Path,
+    is_expected: &impl Fn(&Path, bool) -> Result<bool>,
+) -> Result<bool> {
     for entry in fs::read_dir(folder).map_err(Error::UsbIo)? {
         let entry = entry.map_err(Error::UsbIo)?;
         let is_folder = entry.file_type().map_err(Error::UsbIo)?.is_dir();
         let path = entry.path();
-        if !(if is_folder { contains_only(&path, is_expected)? } else { is_expected(&path)? }) {
+        if !is_expected(&path, is_folder)? || (is_folder && !contains_only(&path, is_expected)?) {
             return Ok(false);
         }
     }
     Ok(true)
-}
-
-/// Deletes a folder that has no files. Anything else makes it stay.
-fn delete_empty(folder: &Path) {
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            delete_empty(&entry.path());
-        }
-    }
-    let _ = fs::remove_dir(folder);
 }
 
 /// The first file that exists, is not one of `ours` and has other content.
@@ -435,11 +436,6 @@ pub fn move_into(
     }
     if !obstacles.is_empty() {
         delete(folder, obstacles.keys().cloned().collect(), obstacles);
-        files
-            .keys()
-            .map(|path| path.resolve(folder))
-            .filter(|path| path.is_dir())
-            .for_each(|path| delete_empty(&path));
     }
     // Settings go first: `is_intact` ignores them, so recovery would not notice one left behind.
     let (settings, others): (Vec<_>, Vec<_>) =
