@@ -15,6 +15,7 @@ pub enum Reply {
     File(Vec<u8>),
     Tagged(Vec<u8>, &'static str),
     Truncated(Vec<u8>),
+    WebPage,
     Redirect(String),
     Status(u16),
 }
@@ -85,6 +86,9 @@ fn answer(
         }
         Reply::Tagged(body, etag) => (200, format!("ETag: {etag}\r\n"), body.len(), body),
         Reply::Truncated(body) => (200, String::new(), body.len() * 2, body),
+        Reply::WebPage => {
+            (200, "Content-Type: text/html; charset=UTF-8\r\n".into(), 4, b"page".to_vec())
+        }
         Reply::Redirect(target) => (302, format!("Location: {target}\r\n"), 0, Vec::new()),
         Reply::Status(status) => (status, String::new(), 0, Vec::new()),
     };
@@ -114,8 +118,14 @@ pub fn index_package(rows: &[(&str, &str, &str)]) -> Vec<u8> {
 }
 
 pub fn zip_with(entry: &str, content: &[u8]) -> Vec<u8> {
+    zip_entries(&[(entry, content)])
+}
+
+pub fn zip_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    writer.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
-    writer.write_all(content).unwrap();
+    for (name, content) in entries {
+        writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(content).unwrap();
+    }
     writer.finish().unwrap().into_inner()
 }

@@ -5,9 +5,10 @@ use std::sync::atomic::AtomicBool;
 use usb_toolkit::{
     cache::Cache,
     engine::{Engine, Request, Target},
+    feeds::{Feeds, ORIGINS, Origin},
     http::HttpClient,
     index::{INDEX_URL, IndexStore},
-    manifest::{MANIFESTS_URL, fetch_installer},
+    manifest::{MANIFESTS_URL, Wanted, fetch_installer},
     mirrors,
     starter::PROGRAMS,
 };
@@ -23,11 +24,12 @@ fn every_starter_program_has_a_usable_manifest() {
 
     let failures: Vec<_> = PROGRAMS
         .iter()
+        .filter(|program| ORIGINS.iter().all(|(id, _)| *id != program.id))
         .filter_map(|program| {
             let Some(package) = catalog.find(program.id) else {
                 return Some(format!("{}: not in the index", program.id));
             };
-            match fetch_installer(&http, &base, &package.id, &package.version) {
+            match fetch_installer(&http, &base, &package.id, &package.version, Wanted::Installer) {
                 Ok(installer) => {
                     println!("{} {} {}", package.id, package.version, installer.url);
                     None
@@ -41,6 +43,29 @@ fn every_starter_program_has_a_usable_manifest() {
 
 #[test]
 #[ignore = "uses the internet"]
+fn every_other_origin_describes_a_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let http = HttpClient::default();
+    let store = IndexStore::new(folder.path().into());
+    let catalog = store.refresh(&http, &INDEX_URL.parse().unwrap()).unwrap();
+    let base = MANIFESTS_URL.parse().unwrap();
+    store.refresh_feeds(&http, &Feeds::default()).unwrap();
+    let complete = store.load().unwrap();
+
+    for (id, origin) in ORIGINS {
+        let installer = match origin {
+            Origin::WingetPortable(program) => {
+                let version = &catalog.find(program).unwrap().version;
+                fetch_installer(&http, &base, program, version, Wanted::Portable).unwrap()
+            }
+            _ => Feeds::default().fetch(&http, id).unwrap().unwrap().installer,
+        };
+        println!("{id} {} {}", complete.find(id).unwrap().version, installer.url);
+    }
+}
+
+#[test]
+#[ignore = "uses the internet"]
 fn programs_with_a_mirror_can_be_installed() {
     let (pc, usb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let http = HttpClient::default();
@@ -50,7 +75,8 @@ fn programs_with_a_mirror_can_be_installed() {
     let engine = Engine::new(http, MANIFESTS_URL.parse().unwrap(), cache);
     let target = Target::new(usb.path().into(), "exFAT".into());
 
-    for mirror in mirrors::known() {
+    // The AMD driver takes 1.7 GB, so its mirror is only checked by hand.
+    for mirror in mirrors::known().into_iter().filter(|mirror| !mirror.id.starts_with("AMD.")) {
         let program = PROGRAMS.iter().find(|program| program.id == mirror.id).unwrap();
         let version = catalog.find(program.id).unwrap().version.clone();
         let request = Request { id: mirror.id, version, group: program.group };

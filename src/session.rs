@@ -18,6 +18,7 @@ use crate::{
     drives::{Drive, usb_drives},
     engine::{Engine, Found, Progress, Request, Status, Target, status},
     error::{Error, Result},
+    feeds::Feeds,
     files,
     http::HttpClient,
     index::{Catalog, INDEX_URL, IndexStore, Package},
@@ -36,6 +37,7 @@ pub struct Sources {
     pub http: HttpClient,
     pub index_url: Url,
     pub manifests_url: Url,
+    pub feeds: Feeds,
     pub drives: DriveList,
     pub drive_poll: Duration,
 }
@@ -46,6 +48,7 @@ impl Default for Sources {
             http: HttpClient::default(),
             index_url: INDEX_URL.parse().expect("constant URL"),
             manifests_url: MANIFESTS_URL.parse().expect("constant URL"),
+            feeds: Feeds::default(),
             drives: Arc::new(usb_drives),
             drive_poll: Duration::from_secs(3),
         }
@@ -121,7 +124,8 @@ impl Session {
     pub fn start(data_folder: &Path, sources: Sources, repaint: Repaint) -> Self {
         let (sender, receiver) = mpsc::channel();
         let cache = Cache::new(data_folder.join("cache"));
-        let engine = Engine::new(sources.http.clone(), sources.manifests_url.clone(), cache);
+        let engine = Engine::new(sources.http.clone(), sources.manifests_url.clone(), cache)
+            .with_feeds(sources.feeds.clone());
         let selection_file = SelectionFile::new(data_folder.join("selection.json"));
         let events = Events { sender: sender.clone(), repaint: repaint.clone() };
         let (selection, selections_to_save, notice) = match selection_file.load() {
@@ -328,7 +332,7 @@ impl Session {
                 && match row.status {
                     Some(Status::NotInstalled | Status::Modified) => row.selected || !row.is_listed,
                     Some(Status::Outdated) => true,
-                    Some(Status::UpToDate) | None => false,
+                    Some(Status::UpToDate | Status::Unknown) | None => false,
                 }
         })
     }
@@ -441,7 +445,16 @@ impl Session {
             if needs_cached && let Ok(catalog) = index.load() {
                 events.send(Event::Catalog(Ok(catalog)));
             }
-            events.send(Event::Catalog(index.refresh(&sources.http, &sources.index_url)));
+            let refreshed = index.refresh(&sources.http, &sources.index_url);
+            let is_online = refreshed.is_ok();
+            events.send(Event::Catalog(refreshed));
+            if is_online {
+                let result = index.refresh_feeds(&sources.http, &sources.feeds);
+                events.send(Event::Catalog(index.load()));
+                if let Err(error) = result {
+                    events.send(Event::Catalog(Err(error)));
+                }
+            }
         });
     }
 

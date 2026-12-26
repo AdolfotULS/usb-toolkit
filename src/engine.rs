@@ -13,10 +13,11 @@ use crate::{
     cache::Cache,
     drives,
     error::{Error, Result},
+    feeds::{self, Feeds, Origin, Published},
     files,
     hash::Sha256,
     http::HttpClient,
-    manifest::{Installer, fetch_installer},
+    manifest::{Wanted, fetch_installer},
     mirrors::{self, Mirror, Source},
     names::is_safe_file_name,
     starter::Group,
@@ -54,6 +55,8 @@ pub enum Status {
     UpToDate,
     Outdated,
     Modified,
+    /// Installed, but no catalog says which version is the latest.
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +76,7 @@ pub fn status(found: Option<&Found>, latest: Option<&str>) -> Status {
         {
             Status::Outdated
         }
+        (Some(_), None) => Status::Unknown,
         _ => Status::UpToDate,
     }
 }
@@ -149,7 +153,10 @@ struct Pending {
 fn is_source_failure(error: &Error) -> bool {
     matches!(
         error,
-        Error::HttpStatus { .. } | Error::Network { .. } | Error::IncompleteDownload { .. }
+        Error::HttpStatus { .. }
+            | Error::Network { .. }
+            | Error::IncompleteDownload { .. }
+            | Error::WebPage { .. }
     )
 }
 
@@ -158,17 +165,36 @@ pub struct Engine {
     manifests: Url,
     cache: Cache,
     mirrors: Vec<Mirror>,
+    feeds: Feeds,
 }
 
 impl Engine {
     pub fn new(http: HttpClient, manifests: Url, cache: Cache) -> Self {
-        Self { http, manifests, cache, mirrors: mirrors::known() }
+        Self { http, manifests, cache, mirrors: mirrors::known(), feeds: Feeds::default() }
     }
 
     #[doc(hidden)]
     pub fn with_mirrors(mut self, mirrors: Vec<Mirror>) -> Self {
         self.mirrors = mirrors;
         self
+    }
+
+    pub fn with_feeds(mut self, feeds: Feeds) -> Self {
+        self.feeds = feeds;
+        self
+    }
+
+    /// Other catalogs only describe their latest version, which can be newer than the requested one.
+    fn fetch(&self, id: &str, version: &str) -> Result<Published> {
+        if let Some(published) = self.feeds.fetch(&self.http, id) {
+            return published;
+        }
+        let (id, wanted) = match feeds::origin(id) {
+            Some(Origin::WingetPortable(base)) => (base, Wanted::Portable),
+            _ => (id, Wanted::Installer),
+        };
+        let installer = fetch_installer(&self.http, &self.manifests, id, version, wanted)?;
+        Ok(Published { version: version.to_owned(), installer })
     }
 
     fn can_roll_back(&self, id: &str, installed: &Installed) -> bool {
@@ -205,17 +231,17 @@ impl Engine {
         let store = target.store();
         let state = target.explain(load_recovered(&store, cancel))?;
         report(Progress { phase: Phase::ReadingManifest, done: 0, total: None });
-        let installer = fetch_installer(&self.http, &self.manifests, id, &request.version)?;
+        let published = self.fetch(id, &request.version)?;
         files::check_cancelled(cancel)?;
         let release = Release {
-            version: request.version.clone(),
-            path: destination(&state, id, request.group, &installer.file_name)?,
-            sha256: installer.sha256,
+            version: published.version.clone(),
+            path: destination(&state, id, request.group, &published.installer.file_name)?,
+            sha256: published.installer.sha256,
         };
         check_ownership(&store, &state, id, &release, cancel)?;
         let source = match self.cache.find(id, release.sha256, cancel)? {
             Some(source) => source,
-            None => self.download(target, request, installer, report, cancel)?,
+            None => self.download(target, id, &published, report, cancel)?,
         };
         target.explain(self.place(target, id, release, &source, report, cancel))
     }
@@ -223,15 +249,15 @@ impl Engine {
     fn download(
         &self,
         target: &Target,
-        request: &Request,
-        installer: Installer,
+        id: &str,
+        Published { version, installer }: &Published,
         report: Report,
         cancel: &AtomicBool,
     ) -> Result<PathBuf> {
         let mut download = |source: &Source| {
             self.cache.download(
                 &self.http,
-                &request.id,
+                id,
                 source,
                 &|size| target.check_capacity(size),
                 &mut |done, total| report(Progress { phase: Phase::Downloading, done, total }),
@@ -243,8 +269,8 @@ impl Engine {
             Err(error) if is_source_failure(&error) => error,
             result => return result,
         };
-        let mirror = self.mirrors.iter().find(|mirror| mirror.id == request.id);
-        let mirror = mirror.and_then(|mirror| mirror.source(&installer, &request.version));
+        let mirror = self.mirrors.iter().find(|mirror| mirror.id == id);
+        let mirror = mirror.and_then(|mirror| mirror.source(installer, version));
         let Some(mirror) = mirror else { return Err(error) };
         files::check_cancelled(cancel)?;
         download(&mirror).map_err(|failure| {

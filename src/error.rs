@@ -52,6 +52,10 @@ pub enum Error {
         "The file for {0} does not match the published SHA256, so it was not installed. The manifest may be behind the vendor; try again in a few hours."
     )]
     HashMismatch(String),
+    #[error(
+        "{host} sent a web page instead of the file. The vendor may block automatic downloads. Try again later or download it from the official website."
+    )]
+    WebPage { host: String },
     #[error("{vendor} The alternative source failed too: {mirror}")]
     MirrorFailed { vendor: Box<Error>, mirror: Box<Error> },
     #[error("The package with {id} is not valid ({detail}). Try again later.")]

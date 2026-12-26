@@ -25,9 +25,10 @@ pub struct HttpClient {
 }
 
 pub struct Download {
-    host: String,
+    pub host: String,
     pub length: Option<u64>,
     pub etag: Option<String>,
+    pub is_web_page: bool,
     body: ureq::Body,
 }
 
@@ -67,10 +68,14 @@ impl HttpClient {
         self.request(url, etag)
     }
 
-    pub fn get_text(&self, url: &Url, limit: u64) -> Result<String> {
+    pub fn get_bytes(&self, url: &Url, limit: u64) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.get(url)?.save(&mut bytes, limit, &AtomicBool::new(false), &mut |_| {})?;
-        String::from_utf8(bytes).map_err(|_| Error::Network {
+        Ok(bytes)
+    }
+
+    pub fn get_text(&self, url: &Url, limit: u64) -> Result<String> {
+        String::from_utf8(self.get_bytes(url, limit)?).map_err(|_| Error::Network {
             host: host_of(url),
             detail: "unreadable response".into(),
         })
@@ -137,7 +142,10 @@ impl Download {
         let headers = response.headers();
         let text = |name| headers.get(name)?.to_str().ok().map(str::to_owned);
         let length = text(header::CONTENT_LENGTH).and_then(|value| value.parse().ok());
-        Self { host, length, etag: text(header::ETAG), body: response.into_body() }
+        let is_web_page =
+            text(header::CONTENT_TYPE).is_some_and(|kind| kind.starts_with("text/html"));
+        let etag = text(header::ETAG);
+        Self { host, length, etag, is_web_page, body: response.into_body() }
     }
 
     pub fn save(
