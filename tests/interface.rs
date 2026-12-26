@@ -103,8 +103,12 @@ impl Bench {
     }
 
     fn open(&self) -> Session {
+        Session::start(self.pc.path(), self.sources(), Arc::new(|| {}))
+    }
+
+    fn sources(&self) -> Sources {
         let drives = self.drives.clone();
-        let sources = Sources {
+        Sources {
             http: HttpClient::for_local_server(),
             index_url: self.server.url("index"),
             manifests_url: self.server.url("manifests/"),
@@ -119,8 +123,8 @@ impl Bench {
                 drives => Ok(drives),
             }),
             drive_poll: Duration::from_millis(20),
-        };
-        Session::start(self.pc.path(), sources, Arc::new(|| {}))
+            picker: Arc::new(|_| Vec::new()),
+        }
     }
 
     fn open_ready(&self) -> Session {
@@ -183,7 +187,7 @@ fn fills_updates_and_rolls_back_a_usb() {
     finish(&mut session);
     assert_eq!(status_of(&session, CPU_Z), (Some(Status::UpToDate), None));
 
-    session.roll_back(CPU_Z);
+    session.roll_back(CPU_Z, false);
     finish(&mut session);
     assert_eq!(status_of(&session, CPU_Z), (Some(Status::Outdated), None));
     assert_eq!(session.programs_to_update().len(), 1);
@@ -414,7 +418,7 @@ fn neither_a_cancelled_job_nor_a_restore_is_resumed() {
     wait(&mut session, |session| !session.is_refreshing());
     session.update_all();
     finish(&mut session);
-    session.roll_back(CPU_Z);
+    session.roll_back(CPU_Z, false);
     reconnect(&mut session);
     assert!(session.programs_to_resume().is_empty());
 }
@@ -474,8 +478,95 @@ fn rebuilds_a_damaged_registry_on_request() {
     assert_eq!(status_of(&session, CPU_Z), (Some(Status::UpToDate), None));
 }
 
+#[test]
+fn local_tools_work_offline_and_ask_before_replacing_changes() {
+    let bench = Bench::new();
+    bench.server.set("index", Reply::Status(503));
+    let source = bench.pc.path().join("My tools");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("run.cmd"), "one").unwrap();
+    let copied = bench.usb.path().join("Tools/Custom/My tools/run.cmd");
+    let id = usb_toolkit::local::id_of("My tools");
+    let mut session = bench.open_ready();
+    session.add_local(source.clone());
+    finish(&mut session);
+    assert_eq!(session.programs_to_apply(), [(id.clone(), Group::Custom)]);
+    session.apply();
+    finish(&mut session);
+    assert_eq!(status_of(&session, &id), (Some(Status::UpToDate), None));
+
+    fs::write(source.join("run.cmd"), "two").unwrap();
+    session.inspect();
+    finish(&mut session);
+    assert_eq!(session.programs_to_update(), [(id.clone(), Group::Custom)]);
+    session.update_all();
+    finish(&mut session);
+    assert_eq!(fs::read_to_string(&copied).unwrap(), "two");
+    session.roll_back(&id, false);
+    finish(&mut session);
+    assert_eq!(status_of(&session, &id), (Some(Status::Outdated), None));
+
+    fs::write(&copied, "edited").unwrap();
+    session.update_all();
+    finish(&mut session);
+    let (status, error) = status_of(&session, &id);
+    assert_eq!(status, Some(Status::Modified), "it was edited after the last check");
+    assert!(error.is_some());
+    session.inspect();
+    finish(&mut session);
+    assert_eq!(status_of(&session, &id).0, Some(Status::Modified));
+    assert!(session.programs_to_apply().is_empty() && session.programs_to_update().is_empty());
+
+    let mut window = window(session);
+    window.step();
+    window.get_by_label("Replace…").click();
+    window.step();
+    window.step();
+    assert_eq!(fs::read_to_string(&copied).unwrap(), "edited", "it only asks");
+    window.get_by_label("Replace").click();
+    window.step();
+    wait_for_label(&mut window, "Up to date");
+    assert_eq!(fs::read_to_string(&copied).unwrap(), "two");
+}
+
+#[test]
+fn a_local_tool_without_its_source_is_kept_and_explained() {
+    let bench = Bench::new();
+    let source = bench.pc.path().join("clean.cmd");
+    fs::write(&source, "clean").unwrap();
+    let id = usb_toolkit::local::id_of("clean");
+    let mut session = bench.open_ready();
+    session.add_local(source.clone());
+    finish(&mut session);
+    session.apply();
+    finish(&mut session);
+    fs::remove_file(source).unwrap();
+    drop(session);
+
+    let session = bench.open_ready();
+    assert_eq!(status_of(&session, &id), (Some(Status::Unknown), None));
+    let row = session.rows(Group::Custom).into_iter().find(|row| row.id == id).unwrap();
+    assert!(row.notices.iter().any(|notice| notice.contains("is kept")), "{:?}", row.notices);
+    assert!(session.programs_to_update().is_empty());
+}
+
+#[test]
+fn the_window_adds_a_folder_chosen_by_the_user() {
+    let bench = Bench::new();
+    let source = bench.pc.path().join("Picked");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a.txt"), "a").unwrap();
+    let mut sources = bench.sources();
+    sources.picker = Arc::new(move |_| vec![source.clone()]);
+    let mut window = window(Session::start(bench.pc.path(), sources, Arc::new(|| {})));
+    window.step();
+    window.get_by_label("Folder…").click();
+    window.step();
+    wait_for_label(&mut window, "Picked");
+}
+
 fn window(session: Session) -> Harness<'static, App> {
-    Harness::builder().with_size([960.0, 900.0]).build_eframe(|_| App::new(session))
+    Harness::builder().with_size([960.0, 2400.0]).build_eframe(|_| App::new(session))
 }
 
 fn wait_for_label(window: &mut Harness<App>, label: &str) {

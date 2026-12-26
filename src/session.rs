@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,21 +16,33 @@ use url::Url;
 use crate::{
     cache::Cache,
     drives::{Drive, usb_drives},
-    engine::{Engine, Found, Progress, Request, Status, Target, status},
+    engine::{Engine, Found, Phase, Progress, Request, Status, Target, status},
     error::{Error, Result},
     feeds::Feeds,
     files,
     http::HttpClient,
     index::{Catalog, INDEX_URL, IndexStore, Package},
+    local::{self, LocalTool, Snapshot},
     manifest::MANIFESTS_URL,
+    names::is_own_id,
     selection::{Selection, SelectionFile},
     starter::{Group, PROGRAMS},
+    state::Release,
 };
 
 const SEARCH_LIMIT: usize = 30;
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 pub type DriveList = Arc<dyn Fn() -> std::io::Result<Vec<Drive>> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    File,
+    Folder,
+}
+
+/// Asks the user for files or folders of this PC. Nothing is returned when they cancel.
+pub type Picker = Arc<dyn Fn(Pick) -> Vec<PathBuf> + Send + Sync>;
 
 /// Where the session gets its data from; tests replace every part.
 pub struct Sources {
@@ -40,6 +52,7 @@ pub struct Sources {
     pub feeds: Feeds,
     pub drives: DriveList,
     pub drive_poll: Duration,
+    pub picker: Picker,
 }
 
 impl Default for Sources {
@@ -51,8 +64,19 @@ impl Default for Sources {
             feeds: Feeds::default(),
             drives: Arc::new(usb_drives),
             drive_poll: Duration::from_secs(3),
+            picker: Arc::new(pick),
         }
     }
+}
+
+fn pick(what: Pick) -> Vec<PathBuf> {
+    let dialog = rfd::FileDialog::new();
+    match what {
+        Pick::File => dialog.pick_file(),
+        Pick::Folder => dialog.pick_folder(),
+    }
+    .into_iter()
+    .collect()
 }
 
 enum Event {
@@ -62,6 +86,9 @@ enum Event {
     Inspected(Result<BTreeMap<String, Found>>),
     Progress(String, Progress),
     Finished(String, Result<Found>),
+    Scanned(String, Result<Snapshot>),
+    Picked(Vec<PathBuf>),
+    PickerClosed,
     SelectionNotSaved(Error),
     JobEnded,
 }
@@ -69,7 +96,7 @@ enum Event {
 pub struct Row {
     pub id: String,
     pub name: String,
-    pub notice: Option<&'static str>,
+    pub notices: Vec<String>,
     pub selected: bool,
     pub is_listed: bool,
     pub is_custom: bool,
@@ -79,12 +106,28 @@ pub struct Row {
     pub previous: Option<String>,
     pub activity: Option<Activity>,
     pub error: Option<String>,
+    /// Its changes on the USB are work of the user, so replacing them has to be confirmed.
+    pub needs_confirmation: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
     Waiting,
     Running(Progress),
+}
+
+enum Task {
+    Package(Request),
+    Local { id: String, tool: LocalTool, replaces_changes: bool },
+}
+
+impl Task {
+    fn id(&self) -> &str {
+        match self {
+            Self::Package(request) => &request.id,
+            Self::Local { id, .. } => id,
+        }
+    }
 }
 
 /// The programs a removed USB drive left unfinished. Restoring a version is not recorded:
@@ -110,6 +153,8 @@ pub struct Session {
     found: Option<BTreeMap<String, Found>>,
     activities: HashMap<String, Activity>,
     errors: HashMap<String, String>,
+    /// What the local tools contain on this PC, or why they could not be read.
+    snapshots: HashMap<String, std::result::Result<Snapshot, String>>,
     interrupted: Option<Interrupted>,
     index_error: Option<String>,
     usb_error: Option<Error>,
@@ -118,6 +163,7 @@ pub struct Session {
     is_refreshing: bool,
     is_busy: bool,
     is_auto_select_paused: bool,
+    is_picking: bool,
 }
 
 impl Session {
@@ -153,6 +199,7 @@ impl Session {
             found: None,
             activities: HashMap::new(),
             errors: HashMap::new(),
+            snapshots: HashMap::new(),
             interrupted: None,
             index_error: None,
             usb_error: None,
@@ -161,6 +208,7 @@ impl Session {
             is_refreshing: false,
             is_busy: false,
             is_auto_select_paused: false,
+            is_picking: false,
         };
         session.watch_drives();
         session.refresh_index();
@@ -243,6 +291,50 @@ impl Session {
         self.save_selection();
     }
 
+    pub fn is_picking(&self) -> bool {
+        self.is_picking
+    }
+
+    /// Opens a system dialog without blocking the window.
+    pub fn pick_local(&mut self, what: Pick) {
+        if self.is_picking {
+            return;
+        }
+        self.is_picking = true;
+        let (events, picker) = (self.events(), self.sources.picker.clone());
+        thread::spawn(move || {
+            let events = EndsWith { events, last: Some(Event::PickerClosed) };
+            events.send(Event::Picked(picker(what)));
+        });
+    }
+
+    pub fn add_local(&mut self, source: PathBuf) {
+        match LocalTool::new(source).and_then(|tool| self.selection.add_local(tool)) {
+            Ok(()) => {
+                self.notice = None;
+                self.save_selection();
+                self.scan_new_tools();
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+    }
+
+    /// Reads the local tools that were added after the last check.
+    fn scan_new_tools(&mut self) {
+        if self.is_busy || self.found.is_none() {
+            return;
+        }
+        let tools = self.local_tools(|id| !self.snapshots.contains_key(id));
+        if !tools.is_empty() {
+            self.run(move |job| job.scan(tools));
+        }
+    }
+
+    fn local_tools(&self, is_wanted: impl Fn(&str) -> bool) -> Vec<(String, PathBuf)> {
+        let tools = self.selection.local().filter(|(id, _)| is_wanted(id));
+        tools.map(|(id, tool)| (id.to_owned(), tool.source.clone())).collect()
+    }
+
     pub fn remove_program(&mut self, id: &str) {
         self.selection.remove(id);
         self.save_selection();
@@ -256,15 +348,20 @@ impl Session {
     }
 
     pub fn rows(&self, group: Group) -> Vec<Row> {
-        let starters = PROGRAMS
-            .iter()
-            .filter(|program| program.group == group)
-            .map(|program| self.row(program.id, program.name, program.notice));
+        let starters = PROGRAMS.iter().filter(|program| program.group == group).map(|program| {
+            let notices = program.notice.into_iter().map(str::to_owned).collect();
+            self.row(program.id, program.name, notices)
+        });
+        let local = self
+            .selection
+            .local()
+            .filter(|_| group == Group::Custom)
+            .map(|(id, tool)| self.row(id, &tool.name, self.local_notices(id, tool)));
         let custom = self
             .selection
             .custom()
             .filter(|_| group == Group::Custom)
-            .map(|(id, program)| self.row(id, &program.name, None));
+            .map(|(id, program)| self.row(id, &program.name, Vec::new()));
         let unlisted = self
             .found
             .iter()
@@ -272,27 +369,41 @@ impl Session {
             .filter(|(id, found)| {
                 found.installed.release.path.group == group && !self.selection.contains(id)
             })
-            .map(|(id, _)| {
+            .map(|(id, found)| {
                 let package = self.catalog.as_ref().and_then(|catalog| catalog.find(id));
-                self.row(id, package.map_or(id, |package| &package.name), None)
+                let known = package.map(|package| package.name.as_str());
+                let folder = found.installed.release.path.file_name.as_str();
+                let name = known.unwrap_or(if is_own_id(id) { folder } else { id });
+                self.row(id, name, Vec::new())
             });
-        starters.chain(custom).chain(unlisted).collect()
+        starters.chain(custom).chain(local).chain(unlisted).collect()
     }
 
-    fn row(&self, id: &str, name: &str, notice: Option<&'static str>) -> Row {
+    fn local_notices(&self, id: &str, tool: &LocalTool) -> Vec<String> {
+        let origin = format!("Copied from {}", tool.source.display());
+        let problem = self.snapshots.get(id).and_then(|snapshot| snapshot.as_ref().err());
+        [origin].into_iter().chain(problem.cloned()).collect()
+    }
+
+    fn row(&self, id: &str, name: &str, notices: Vec<String>) -> Row {
         let found = self.found_program(id);
         let latest = self.latest(id);
+        let status = self.found.as_ref().map(|_| match found {
+            Some(found) if local::is_local(id) => self.local_status(id, found),
+            found => status(found, latest),
+        });
         let previous = found
             .filter(|found| found.can_roll_back)
             .and_then(|found| found.installed.previous.as_ref());
         Row {
             id: id.to_owned(),
             name: name.to_owned(),
-            notice,
+            notices,
             selected: self.selection.is_selected(id),
             is_listed: self.selection.contains(id),
-            is_custom: self.selection.custom().any(|(custom, _)| custom == id),
-            status: self.found.as_ref().map(|_| status(found, latest)),
+            is_custom: self.selection.is_custom(id),
+            status,
+            needs_confirmation: local::is_local(id) && status == Some(Status::Modified),
             installed: found.map(|found| found.installed.release.version.clone()),
             latest: latest.map(str::to_owned),
             previous: previous.map(|release| release.version.clone()),
@@ -305,7 +416,25 @@ impl Session {
         self.found.as_ref()?.get(id)
     }
 
+    /// Dates can repeat or go back, so only the content decides.
+    fn local_status(&self, id: &str, found: &Found) -> Status {
+        match self.snapshots.get(id) {
+            _ if !found.intact => Status::Modified,
+            Some(Ok(snapshot)) if snapshot.files == found.installed.release.files => {
+                Status::UpToDate
+            }
+            Some(Ok(_)) => Status::Outdated,
+            Some(Err(_)) | None => Status::Unknown,
+        }
+    }
+
     fn latest(&self, id: &str) -> Option<&str> {
+        if local::is_local(id) {
+            let snapshot = self.snapshots.get(id)?.as_ref().ok()?;
+            let installed = self.found_program(id).map(|found| &found.installed.release);
+            let is_same = |release: &&Release| release.files == snapshot.files;
+            return Some(installed.filter(is_same).map_or(&snapshot.version, |same| &same.version));
+        }
         self.catalog.as_ref()?.find(id).map(|package| package.version.as_str())
     }
 
@@ -313,7 +442,9 @@ impl Session {
     /// so going back to a previous version is not undone here.
     pub fn programs_to_apply(&self) -> Vec<(String, Group)> {
         self.programs_with(|row| {
-            row.selected && matches!(row.status, Some(Status::NotInstalled | Status::Modified))
+            row.selected
+                && !row.needs_confirmation
+                && matches!(row.status, Some(Status::NotInstalled | Status::Modified))
         })
     }
 
@@ -329,6 +460,7 @@ impl Session {
         }
         self.programs_with(|row| {
             job.programs.contains(&row.id)
+                && !row.needs_confirmation
                 && match row.status {
                     Some(Status::NotInstalled | Status::Modified) => row.selected || !row.is_listed,
                     Some(Status::Outdated) => true,
@@ -338,13 +470,11 @@ impl Session {
     }
 
     fn programs_with(&self, condition: impl Fn(&Row) -> bool) -> Vec<(String, Group)> {
-        if self.catalog.is_none() {
-            return Vec::new();
-        }
         let rows = |group| self.rows(group).into_iter().map(move |row| (row, group));
         Group::ALL
             .into_iter()
             .flat_map(rows)
+            .filter(|(row, _)| self.catalog.is_some() || is_own_id(&row.id))
             .filter(|(row, _)| condition(row))
             .map(|(row, group)| (row.id, group))
             .collect()
@@ -362,35 +492,45 @@ impl Session {
         self.install(self.programs_to_resume());
     }
 
+    /// Overwrites what the user changed on the USB, after they confirmed it.
+    pub fn replace_changes(&mut self, id: &str) {
+        if let Some(tool) = self.selection.find_local(id).cloned() {
+            self.run_tasks(vec![Task::Local { id: id.to_owned(), tool, replaces_changes: true }]);
+        }
+    }
+
     fn install(&mut self, programs: Vec<(String, Group)>) {
+        if self.is_busy {
+            return;
+        }
+        let mut tasks = Vec::new();
+        for (id, group) in programs {
+            if let Some(tool) = self.selection.find_local(&id).cloned() {
+                tasks.push(Task::Local { id, tool, replaces_changes: false });
+            } else if let Some(version) = self.latest(&id).map(str::to_owned) {
+                tasks.push(Task::Package(Request { id, version, group }));
+            } else {
+                self.errors.insert(id.clone(), Error::NotInIndex(id).to_string());
+            }
+        }
+        self.run_tasks(tasks);
+    }
+
+    fn run_tasks(&mut self, tasks: Vec<Task>) {
         if self.is_busy || self.found.is_none() {
             return;
         }
         self.interrupted =
             self.drive.clone().map(|drive| Interrupted { drive, programs: HashSet::new() });
-        let mut requests = Vec::new();
-        for (id, group) in programs {
-            self.errors.remove(&id);
-            let Some(version) = self.latest(&id).map(str::to_owned) else {
-                self.errors.insert(id.clone(), Error::NotInIndex(id).to_string());
-                continue;
-            };
-            requests.push(Request { id, version, group });
+        for task in &tasks {
+            self.errors.remove(task.id());
+            self.activities.insert(task.id().to_owned(), Activity::Waiting);
         }
-        for request in &requests {
-            self.activities.insert(request.id.clone(), Activity::Waiting);
-        }
-        self.run(move |job| {
-            for Request { id, version, group } in requests {
-                let request = Request { id: id.clone(), version, group };
-                job.run_program(id, |target, report, cancel| {
-                    job.engine.install(target, &request, report, cancel)
-                });
-            }
-        });
+        self.run(move |job| tasks.into_iter().for_each(|task| job.install(task)));
     }
 
-    pub fn roll_back(&mut self, id: &str) {
+    /// `replaces_changes` confirms that changes made on the USB can be lost.
+    pub fn roll_back(&mut self, id: &str, replaces_changes: bool) {
         if self.is_busy || self.found.is_none() {
             return;
         }
@@ -400,7 +540,7 @@ impl Session {
         let id = id.to_owned();
         self.run(move |job| {
             job.run_program(id.clone(), |target, report, cancel| {
-                job.engine.roll_back(target, &id, report, cancel)
+                job.engine.roll_back(target, &id, replaces_changes, report, cancel)
             });
         });
     }
@@ -425,7 +565,16 @@ impl Session {
         }
         self.found = None;
         self.usb_error = None;
-        self.run(|job| job.send(Event::Inspected(job.engine.inspect(&job.target, &job.cancel))));
+        self.snapshots.clear();
+        let tools = self.local_tools(|_| true);
+        self.run(move |job| {
+            let found = job.engine.inspect(&job.target, &job.cancel);
+            let is_usable = found.is_ok();
+            job.send(Event::Inspected(found));
+            if is_usable {
+                job.scan(tools);
+            }
+        });
     }
 
     pub fn cancel(&self) {
@@ -532,10 +681,28 @@ impl Session {
                         if let (Error::UsbRemoved, Some(job)) = (&error, &mut self.interrupted) {
                             job.programs.insert(id.clone());
                         }
+                        // It changed after the last check, and only this offers to replace it.
+                        if let (Error::ModifiedOnUsb(_), Some(found)) =
+                            (&error, self.found.as_mut().and_then(|found| found.get_mut(&id)))
+                        {
+                            found.intact = false;
+                        }
                         self.errors.insert(id, error.to_string());
                     }
                 }
             }
+            Event::Scanned(id, result) => {
+                self.activities.remove(&id);
+                let result = result.map_err(|error| match error {
+                    Error::Cancelled => {
+                        "Its files on this PC were not checked. Press “Check again”.".into()
+                    }
+                    error => error.to_string(),
+                });
+                self.snapshots.insert(id, result);
+            }
+            Event::Picked(sources) => sources.into_iter().for_each(|source| self.add_local(source)),
+            Event::PickerClosed => self.is_picking = false,
             Event::SelectionNotSaved(error) => {
                 self.notice = Some(format!("The selection was not saved. {error}"));
             }
@@ -553,6 +720,7 @@ impl Session {
             self.usb_error = Some(Error::Internal);
         }
         self.follow_drive();
+        self.scan_new_tools();
     }
 
     fn follow_drive(&mut self) {
@@ -648,6 +816,47 @@ struct Job {
 impl Job {
     fn send(&self, event: Event) {
         self.events.send(event);
+    }
+
+    fn install(&self, task: Task) {
+        match task {
+            Task::Package(request) => {
+                self.run_program(request.id.clone(), |target, report, cancel| {
+                    self.engine.install(target, &request, report, cancel)
+                });
+            }
+            Task::Local { id, tool, replaces_changes } => {
+                self.run_program(id.clone(), |target, report, cancel| {
+                    let LocalTool { name, source, .. } = &tool;
+                    let found = self.engine.install_local(
+                        target,
+                        name,
+                        source,
+                        replaces_changes,
+                        report,
+                        cancel,
+                    )?;
+                    let Release { version, files, .. } = found.installed.release.clone();
+                    self.send(Event::Scanned(id, Ok(Snapshot { version, files })));
+                    Ok(found)
+                });
+            }
+        }
+    }
+
+    fn scan(&self, tools: Vec<(String, PathBuf)>) {
+        for (id, source) in tools {
+            let phase = Phase::ReadingSource;
+            let mut report = |done, total| {
+                self.send(Event::Progress(
+                    id.clone(),
+                    Progress { phase, done, total: Some(total) },
+                ));
+            };
+            let scan = || local::scan(&source, self.target.root(), &mut report, &self.cancel);
+            let result = catch_unwind(AssertUnwindSafe(scan)).unwrap_or(Err(Error::Internal));
+            self.send(Event::Scanned(id, result));
+        }
     }
 
     fn run_program(

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     fs::{self, File},
     io::{self, Read, Write},
@@ -12,14 +12,19 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     error::{Error, Result},
+    folders::Contents,
     hash::Sha256,
-    names::{is_safe_file_name, is_valid_package_id, is_valid_version},
+    names::{
+        is_own_id, is_safe_file_name, is_safe_inner_name, is_valid_package_id, is_valid_version,
+    },
     starter::Group,
 };
 
 const FORMAT: u32 = 1;
 /// Stops older versions of the app, which would drop the list of files of a folder.
 const FORMAT_WITH_FOLDERS: u32 = 2;
+/// Stops older versions of the app, which do not know how these programs are updated or restored.
+const FORMAT_WITH_OWN_PROGRAMS: u32 = 3;
 /// Leaves room for the letter, `Tools` and the folders before it within the 260 of Windows.
 const MAX_INNER_PATH: usize = 140;
 const MAX_STATE_SIZE: u64 = 16 * 1024 * 1024;
@@ -104,11 +109,30 @@ impl TryFrom<String> for InnerPath {
     type Error = String;
 
     fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
-        if text.chars().count() <= MAX_INNER_PATH && text.split('/').all(is_safe_file_name) {
+        if text.chars().count() <= MAX_INNER_PATH && text.split('/').all(is_safe_inner_name) {
             Ok(Self(text))
         } else {
             Err(format!("path not allowed: {text}"))
         }
+    }
+}
+
+/// How the downloaded or packed file ends up on the USB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    /// As it is. Older states also have it in the extracted programs that the app knows.
+    #[default]
+    File,
+    /// Extracted. Its settings belong to the user once they are copied.
+    Folder,
+    /// Extracted, and every file has to be equal to the original.
+    Mirror,
+}
+
+impl Layout {
+    fn is_file(&self) -> bool {
+        *self == Self::File
     }
 }
 
@@ -121,9 +145,15 @@ pub struct Release {
     /// What an extracted program contains; then `path` is its folder. Empty for a single file.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<InnerPath, Sha256>,
+    #[serde(default, skip_serializing_if = "Layout::is_file")]
+    pub layout: Layout,
 }
 
 impl Release {
+    pub fn contents(&self) -> Contents<'_> {
+        Contents { files: &self.files, keeps_settings: self.layout != Layout::Mirror }
+    }
+
     pub fn is_folder(&self) -> bool {
         !self.files.is_empty()
     }
@@ -134,6 +164,9 @@ impl Release {
 pub struct FolderLeftovers {
     pub folder: ToolPath,
     pub files: BTreeSet<InnerPath>,
+    /// The ones listed here are only deleted while their content is still this one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hashes: BTreeMap<InnerPath, Sha256>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,24 +207,29 @@ impl State {
             .map(|(id, _)| id.as_str())
     }
 
-    /// Keys of the files that this app copied into the folder of a program.
-    pub(crate) fn files_in(&self, folder: &ToolPath) -> HashSet<String> {
+    /// Keys of the files that this app copied into the folder of a program. One with a hash is only
+    /// ours while it has that content.
+    pub(crate) fn files_in(&self, folder: &ToolPath) -> HashMap<String, Option<Sha256>> {
         let installed = self
             .programs
             .values()
             .filter(|installed| installed.release.path.is_same_file(folder))
-            .flat_map(|installed| installed.release.files.keys());
+            .flat_map(|installed| installed.release.files.keys())
+            .map(|path| (path.key(), None));
         let leftovers = self
             .folder_leftovers
             .iter()
             .filter(|leftovers| leftovers.folder.is_same_file(folder))
-            .flat_map(|leftovers| &leftovers.files);
-        installed.chain(leftovers).map(InnerPath::key).collect()
+            .flat_map(|leftovers| {
+                let hash = |path| leftovers.hashes.get(path).copied();
+                leftovers.files.iter().map(move |path| (path.key(), hash(path)))
+            });
+        leftovers.chain(installed).collect()
     }
 
     fn validate(self) -> Result<Self> {
         let damaged = |detail: String| Err(Error::DamagedState(detail));
-        if ![FORMAT, FORMAT_WITH_FOLDERS].contains(&self.format) {
+        if ![FORMAT, FORMAT_WITH_FOLDERS, FORMAT_WITH_OWN_PROGRAMS].contains(&self.format) {
             return damaged(format!("unknown format {}", self.format));
         }
         let mut paths = HashSet::new();
@@ -208,6 +246,9 @@ impl State {
 pub(crate) fn validate_entry(id: &str, installed: &Installed) -> Result<()> {
     if !is_valid_package_id(id) {
         return Err(Error::DamagedState(format!("invalid program: {id}")));
+    }
+    if !installed.release.layout.is_file() && !installed.release.is_folder() {
+        return Err(Error::DamagedState(format!("{id} has no list of files")));
     }
     let releases = [Some(&installed.release), installed.previous.as_ref()];
     match releases.into_iter().flatten().find(|release| !is_valid_version(&release.version)) {
@@ -257,12 +298,45 @@ impl Store {
         read_json::<State>(&file)?.map_or_else(|| Ok(State::default()), State::validate)
     }
 
+    /// Older versions of the app must not finish an interrupted copy of one of these programs.
+    pub(crate) fn reserve_for(&self, id: &str, state: &State) -> Result<()> {
+        if !is_own_id(id) || state.format == FORMAT_WITH_OWN_PROGRAMS {
+            return Ok(());
+        }
+        self.check_folders()?;
+        let state = State { format: FORMAT_WITH_OWN_PROGRAMS, ..state.clone() };
+        write_json(&self.state_file(), &state)
+    }
+
     pub fn save(&self, state: &State) -> Result<()> {
         self.check_folders()?;
         let mut releases = state.programs.values().map(|installed| &installed.release);
+        let has_own = state.programs.keys().any(|id| is_own_id(id))
+            || state.folder_leftovers.iter().any(|leftovers| !leftovers.hashes.is_empty());
         let has_folders = !state.folder_leftovers.is_empty() || releases.any(Release::is_folder);
-        let format = if has_folders { FORMAT_WITH_FOLDERS } else { FORMAT };
+        let format = match (has_own, has_folders) {
+            (true, _) => FORMAT_WITH_OWN_PROGRAMS,
+            (false, true) => FORMAT_WITH_FOLDERS,
+            (false, false) => FORMAT,
+        };
         write_json(&self.state_file(), &State { format, ..state.clone() })
+    }
+
+    /// Called before replacing files, so a registry that cannot be saved is found in time.
+    pub(crate) fn check_size(&self, state: &State, id: &str, installed: &Installed) -> Result<()> {
+        let size = |value: serde_json::Result<Vec<u8>>| {
+            value.map(|text| text.len() as u64).map_err(|error| Error::UsbIo(error.into()))
+        };
+        let alone = |installed: &Installed| {
+            size(serde_json::to_vec_pretty(&State {
+                programs: [(id.to_owned(), installed.clone())].into(),
+                ..State::default()
+            }))
+        };
+        // The files that the replaced version leaves behind are listed twice.
+        let replaced = state.programs.get(id).map_or(Ok(0), alone)?;
+        let total = size(serde_json::to_vec_pretty(state))? + alone(installed)? + replaced;
+        if total >= MAX_STATE_SIZE { Err(Error::RegistryFull) } else { Ok(()) }
     }
 
     pub fn set_damaged_state_aside(&self) -> Result<()> {
@@ -325,6 +399,9 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let content = serde_json::to_vec_pretty(value).map_err(|error| Error::UsbIo(error.into()))?;
+    if content.len() as u64 >= MAX_STATE_SIZE {
+        return Err(Error::RegistryFull);
+    }
     let temporary = temporary(path);
     let write = || {
         // Creating it anew never follows a link left in its place.
@@ -359,6 +436,7 @@ mod tests {
             path: path.to_owned().try_into().unwrap(),
             sha256: [7; 32].into(),
             files: BTreeMap::new(),
+            layout: Layout::File,
         }
     }
 

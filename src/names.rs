@@ -1,3 +1,5 @@
+use sha2::Digest;
+
 const MAX_FILE_NAME: usize = 150;
 const MAX_VERSION: usize = 128;
 
@@ -8,6 +10,25 @@ pub fn is_safe_file_name(name: &str) -> bool {
         && !name.ends_with(['.', ' '])
         && !name.chars().any(is_forbidden)
         && !is_reserved_device(name)
+}
+
+/// Inside the folder of a program a leading dot, as in `.config`, hides nothing of this app.
+pub fn is_safe_inner_name(name: &str) -> bool {
+    is_safe_file_name(name.trim_start_matches('.'))
+}
+
+/// The start of the IDs that this app gives to programs that are not in any catalog.
+pub const OWN_ID_PREFIX: &str = "usb-toolkit.";
+
+pub fn is_own_id(id: &str) -> bool {
+    id.get(..OWN_ID_PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(OWN_ID_PREFIX))
+}
+
+/// `kind` tells the source of the program and `text` identifies it there, ignoring case.
+pub fn own_id(kind: &str, text: &str) -> String {
+    let hash = sha2::Sha256::digest(text.to_uppercase());
+    let hash: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{OWN_ID_PREFIX}{kind}.{hash}")
 }
 
 pub fn is_valid_package_id(id: &str) -> bool {
@@ -92,6 +113,22 @@ mod tests {
         }
         for id in ["", "single", "a..b", "a.b/../../c", "a.b c", "CON.app", "a.b."] {
             assert!(!is_valid_package_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn own_ids_are_valid_and_ignore_case() {
+        let id = own_id("local", "My tools");
+        assert!(is_valid_package_id(&id) && is_own_id(&id), "{id}");
+        assert_eq!(id, own_id("local", "MY TOOLS"));
+        assert!(is_own_id("USB-Toolkit.local.1") && !is_own_id("Some.App"));
+    }
+
+    #[test]
+    fn inner_names_can_start_with_a_dot() {
+        assert!(is_safe_inner_name(".config") && is_safe_inner_name("a.exe"));
+        for name in ["", ".", "..", "...", ".a/b", "..\\a", ".a."] {
+            assert!(!is_safe_inner_name(name), "{name}");
         }
     }
 

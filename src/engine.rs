@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -16,15 +16,16 @@ use crate::{
     error::{Error, Result},
     feeds::{self, Feeds, Origin, Published},
     files,
-    folders::{self, Package},
+    folders::{self, Files, Package, SourceErrors},
     hash::Sha256,
     http::HttpClient,
+    local,
     manifest::{Wanted, fetch_installer},
     mirrors::{self, Mirror, Source},
     names::is_safe_file_name,
     starter::Group,
     state::{
-        FolderLeftovers, InnerPath, Installed, Release, State, Store, ToolPath, read_json,
+        FolderLeftovers, InnerPath, Installed, Layout, Release, State, Store, ToolPath, read_json,
         rename_durably, validate_entry, write_json,
     },
     version,
@@ -36,6 +37,7 @@ const PARTIAL_EXTENSION: &str = "partial";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     ReadingManifest,
+    ReadingSource,
     Downloading,
     SavingPrevious,
     Copying,
@@ -96,6 +98,10 @@ impl Target {
         Self { root, file_system, free_space: drives::free_space, is_connected: Arc::new(|| true) }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Lets tests simulate a full drive.
     #[doc(hidden)]
     pub fn with_free_space(mut self, free_space: fn(&Path) -> io::Result<u64>) -> Self {
@@ -128,10 +134,10 @@ impl Target {
         Store::new(&self.root)
     }
 
-    fn check_capacity(&self, needed: u64) -> Result<()> {
-        if needed > FAT_MAX_FILE && self.file_system.to_uppercase().starts_with("FAT") {
+    fn check_capacity(&self, needed: u64, largest_file: u64) -> Result<()> {
+        if largest_file > FAT_MAX_FILE && self.file_system.to_uppercase().starts_with("FAT") {
             let file_system = self.file_system.clone();
-            return Err(Error::FileTooLarge { size: needed, file_system });
+            return Err(Error::FileTooLarge { size: largest_file, file_system });
         }
         let free = (self.free_space)(&self.root).map_err(Error::UsbIo)?;
         if free < needed { Err(Error::NoSpace { needed, free }) } else { Ok(()) }
@@ -243,6 +249,7 @@ impl Engine {
             path: destination(&state, id, request.group, file_name)?,
             sha256: published.installer.sha256,
             files: BTreeMap::new(),
+            layout: Layout::File,
         };
         if folder.is_none() {
             check_ownership(&store, &state, id, &release, cancel)?;
@@ -251,7 +258,37 @@ impl Engine {
             Some(source) => source,
             None => self.download(target, id, &published, report, cancel)?,
         };
-        target.explain(self.place(target, id, release, &source, report, cancel))
+        target.explain(self.place(target, id, release, &source, false, report, cancel))
+    }
+
+    /// `replaces_changes` is the confirmation of the user to lose what changed on the USB.
+    pub fn install_local(
+        &self,
+        target: &Target,
+        name: &str,
+        source: &Path,
+        replaces_changes: bool,
+        report: Report,
+        cancel: &AtomicBool,
+    ) -> Result<Found> {
+        target.check_connected()?;
+        let id = &local::id_of(name);
+        let state = target.explain(load_recovered(&target.store(), cancel))?;
+        let path = destination(&state, id, Group::Custom, name)?;
+        let phase = Phase::ReadingSource;
+        let mut reading = |done, total| report(Progress { phase, done, total: Some(total) });
+        let (version, packed) =
+            local::pack(&self.cache, id, source, &target.root, &mut reading, cancel)?;
+        let release = Release {
+            version,
+            path,
+            sha256: packed.sha256,
+            files: BTreeMap::new(),
+            layout: Layout::Mirror,
+        };
+        let placed =
+            self.place(target, id, release, &packed.path, replaces_changes, report, cancel);
+        target.explain(placed)
     }
 
     fn download(
@@ -267,7 +304,7 @@ impl Engine {
                 &self.http,
                 id,
                 source,
-                &|size| target.check_capacity(size),
+                &|size| target.check_capacity(size, size),
                 &mut |done, total| report(Progress { phase: Phase::Downloading, done, total }),
                 cancel,
             )
@@ -296,6 +333,7 @@ impl Engine {
         &self,
         target: &Target,
         id: &str,
+        replaces_changes: bool,
         report: Report,
         cancel: &AtomicBool,
     ) -> Result<Found> {
@@ -307,15 +345,18 @@ impl Engine {
         let mut release = installed.previous.clone().ok_or_else(missing)?;
         let source = self.cache.find(id, release.sha256, cancel)?.ok_or_else(missing)?;
         release.path = destination(&state, id, release.path.group, &release.path.file_name)?;
-        target.explain(self.place(target, id, release, &source, report, cancel))
+        let placed = self.place(target, id, release, &source, replaces_changes, report, cancel);
+        target.explain(placed)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn place(
         &self,
         target: &Target,
         id: &str,
         mut release: Release,
         source: &Path,
+        replaces_changes: bool,
         report: Report,
         cancel: &AtomicBool,
     ) -> Result<Found> {
@@ -324,20 +365,39 @@ impl Engine {
         let store = target.store();
         let state = load_recovered(&store, cancel)?;
         // The files of a folder are not known until they are extracted.
-        let mut package = match feeds::archive_of(id) {
-            (_, Some(_)) => Some(Package::open(source, id)?),
-            _ => {
+        let is_known_folder = feeds::archive_of(id).1.is_some();
+        let mut package = match release.layout {
+            Layout::File if !is_known_folder => {
                 check_ownership(&store, &state, id, &release, cancel)?;
                 None
             }
+            Layout::File | Layout::Folder => Some(Package::open_downloaded(source, id)?),
+            Layout::Mirror => Some(Package::open_packed(source, id)?),
         };
+        let current = state.programs.get(id).map(|installed| &installed.release);
+        let protected = current.filter(|_| local::is_local(id) && !replaces_changes);
+        let modified = || Error::ModifiedOnUsb(release.path.file_name.clone());
+        if let Some(current) = protected
+            && !is_intact(&store, current, cancel)?
+        {
+            return Err(modified());
+        }
+        if let (Some(package), Some(current)) = (&mut package, current)
+            && current.path.is_same_file(&release.path)
+        {
+            package.skip_unchanged(&store.resolve(&release.path), &current.files, cancel)?;
+        }
         store.create_folders(release.path.group)?;
         let mut source = File::open(source).map_err(Error::LocalIo)?;
         let size = match &package {
             Some(package) => package.size(),
             None => source.metadata().map_err(Error::LocalIo)?.len(),
         };
-        target.check_capacity(package.as_ref().map_or(size, Package::needed_space))?;
+        let (needed, largest_file) = match &package {
+            Some(package) => (package.needed_space(), package.largest_file()),
+            None => (size, size),
+        };
+        target.check_capacity(needed, largest_file)?;
         let previous = match state.programs.get(id) {
             Some(current) if current.release.sha256 == release.sha256 => current.previous.clone(),
             Some(current) => self.keep_previous(&store, id, current, report, cancel)?,
@@ -375,7 +435,21 @@ impl Engine {
 
         target.check_connected()?;
         check_ownership(&store, &state, id, &release, cancel)?;
+        if let Some(current) = protected {
+            let folder = store.resolve(&current.path);
+            if folders::edited_file(&partial, &folder, &current.files, cancel)?.is_some() {
+                remove_partial(&partial);
+                return Err(modified());
+            }
+        }
         let pending = Pending { id: id.to_owned(), installed: Installed { release, previous } };
+        let reserved = store
+            .check_size(&state, id, &pending.installed)
+            .and_then(|()| store.reserve_for(id, &state));
+        if let Err(error) = reserved {
+            remove_partial(&partial);
+            return Err(error);
+        }
         write_json(&pending_path(&store), &pending)?;
         let hashes: Vec<_> =
             [Some(&pending.installed.release), pending.installed.previous.as_ref()]
@@ -383,7 +457,7 @@ impl Engine {
                 .flatten()
                 .map(|release| release.sha256)
                 .collect();
-        if let Err(error) = replace(&store, &pending) {
+        if let Err(error) = replace(&store, &state, &pending) {
             if is_replaced_version_safe(&store, &state, id) {
                 discard(&store, &state, &pending);
             }
@@ -407,6 +481,9 @@ impl Engine {
     ) -> Result<Option<Release>> {
         let release = &current.release;
         if self.cache.find(id, release.sha256, cancel)?.is_none() {
+            if release.layout == Layout::Mirror {
+                return self.repack_previous(store, id, current, report, cancel);
+            }
             if release.is_folder() {
                 return Ok(current.previous.clone());
             }
@@ -425,6 +502,40 @@ impl Engine {
             )?;
         }
         Ok(Some(Release { files: BTreeMap::new(), ..release.clone() }))
+    }
+
+    /// The USB has every file of these programs, so it is enough to go back from any PC.
+    fn repack_previous(
+        &self,
+        store: &Store,
+        id: &str,
+        current: &Installed,
+        report: Report,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Release>> {
+        let release = &current.release;
+        if !is_intact(store, release, cancel)? {
+            return Ok(current.previous.clone());
+        }
+        let folder = store.resolve(&release.path);
+        let items = folders::items(&folder, &release.files)?;
+        let total = Some(items.iter().map(|item| item.size).sum());
+        let phase = Phase::SavingPrevious;
+        let packed = self.cache.pack(
+            id,
+            &items,
+            &mut |done| report(Progress { phase, done, total }),
+            SourceErrors {
+                unreadable: |_, error| Error::UsbIo(error),
+                changed: |_| Error::DamagedCopy,
+            },
+            || Ok(()),
+            cancel,
+        )?;
+        if packed.files != release.files {
+            return Err(Error::DamagedCopy);
+        }
+        Ok(Some(Release { files: BTreeMap::new(), sha256: packed.sha256, ..release.clone() }))
     }
 }
 
@@ -466,13 +577,22 @@ fn finish_interrupted(store: &Store, cancel: &AtomicBool) -> Result<State> {
         Err(Error::ForeignFile(_) | Error::Obstructed(_)) => false,
         result => result.map(|()| true)?,
     };
+    let partial = partial_path(store, release.sha256);
+    // The USB may have been edited on another PC since it was removed.
+    let is_edited = match state.programs.get(&pending.id).map(|installed| &installed.release) {
+        Some(current) if local::is_local(&pending.id) => {
+            let folder = store.resolve(&current.path);
+            folders::edited_file(&partial, &folder, &current.files, cancel)?.is_some()
+        }
+        _ => false,
+    };
+    let is_allowed = is_allowed && !is_edited;
     if is_allowed && is_intact(store, release, cancel)? {
         return commit(store, state, pending);
     }
-    let partial = partial_path(store, release.sha256);
     let is_complete = || {
         if release.is_folder() {
-            folders::can_finish(&partial, &store.resolve(&release.path), &release.files, cancel)
+            folders::can_finish(&partial, &store.resolve(&release.path), release.contents(), cancel)
         } else {
             Ok(files::usable_hash(&partial, cancel)? == Some(release.sha256))
         }
@@ -481,7 +601,7 @@ fn finish_interrupted(store: &Store, cancel: &AtomicBool) -> Result<State> {
         discard(store, &state, &pending);
         return Ok(state);
     }
-    match replace(store, &pending) {
+    match replace(store, &state, &pending) {
         Ok(()) => commit(store, state, pending),
         Err(_) if is_replaced_version_safe(store, &state, &pending.id) => {
             discard(store, &state, &pending);
@@ -499,11 +619,12 @@ fn is_replaced_version_safe(store: &Store, state: &State, id: &str) -> bool {
         .is_none_or(|installed| is_intact(store, &installed.release, &never).unwrap_or(false))
 }
 
-fn replace(store: &Store, pending: &Pending) -> Result<()> {
+fn replace(store: &Store, state: &State, pending: &Pending) -> Result<()> {
     let release = &pending.installed.release;
     let (partial, path) = (partial_path(store, release.sha256), store.resolve(&release.path));
     if release.is_folder() {
-        return folders::move_into(&partial, &path, &release.files);
+        let obstacles = obstacles(state, &pending.id, release);
+        return folders::move_into(&partial, &path, release.contents(), &obstacles);
     }
     rename_durably(&partial, &path)
         .map_err(|error| Error::replacing_file(error, release.path.to_string()))
@@ -514,10 +635,18 @@ fn commit(store: &Store, mut state: State, pending: Pending) -> Result<State> {
     match replaced.map(|replaced| replaced.release) {
         Some(release) if release.is_folder() => {
             let current = state.files_in(&release.path);
-            let is_leftover =
-                |path: &InnerPath| !path.is_settings() && !current.contains(&path.key());
-            let files = release.files.into_keys().filter(is_leftover).collect();
-            state.folder_leftovers.push(FolderLeftovers { folder: release.path, files });
+            let contents = release.contents();
+            let is_leftover = |path: &InnerPath| {
+                !contents.is_settings(path) && !current.contains_key(&path.key())
+            };
+            let files: BTreeSet<_> =
+                release.files.keys().filter(|path| is_leftover(path)).cloned().collect();
+            let mut hashes = BTreeMap::new();
+            if release.layout == Layout::Mirror {
+                hashes.clone_from(&release.files);
+                hashes.retain(|path, _| files.contains(path));
+            }
+            state.folder_leftovers.push(FolderLeftovers { folder: release.path, files, hashes });
         }
         Some(release) => state.leftovers.push(release.path),
         None => {}
@@ -535,13 +664,14 @@ fn commit(store: &Store, mut state: State, pending: Pending) -> Result<State> {
     });
     let folder_leftovers = std::mem::take(&mut state.folder_leftovers);
     let folder_count = folder_leftovers.len();
-    for FolderLeftovers { folder, mut files } in folder_leftovers {
+    for FolderLeftovers { folder, mut files, mut hashes } in folder_leftovers {
         // A later version can bring back a file that could not be deleted before.
         let current = state.files_in(&folder);
-        files.retain(|path| !current.contains(&path.key()));
-        let files = folders::delete(&store.resolve(&folder), files);
+        files.retain(|path| !current.contains_key(&path.key()));
+        let files = folders::delete(&store.resolve(&folder), files, &hashes);
         if !files.is_empty() {
-            state.folder_leftovers.push(FolderLeftovers { folder, files });
+            hashes.retain(|path, _| files.contains(path));
+            state.folder_leftovers.push(FolderLeftovers { folder, files, hashes });
         }
     }
     if state.leftovers.len() != count || state.folder_leftovers.len() != folder_count {
@@ -557,7 +687,7 @@ fn discard(store: &Store, state: &State, pending: &Pending) {
     let partial = partial_path(store, release.sha256);
     if release.is_folder() {
         let ours = state.files_in(&release.path);
-        folders::undo_move(&partial, &store.resolve(&release.path), &release.files, &ours);
+        folders::undo_move(&partial, &store.resolve(&release.path), release.contents(), &ours);
     }
     // Both files are harmless and are checked again by the next operation.
     let _ = fs::remove_file(pending_path(store));
@@ -593,6 +723,17 @@ fn destination(state: &State, id: &str, group: Group, file_name: &str) -> Result
         .ok_or_else(|| Error::ForeignFile(format!("{}/{file_name}", group.folder())))
 }
 
+/// The app only knows the content of every file in the programs that are a mirror.
+fn obstacles(state: &State, id: &str, release: &Release) -> Files {
+    let replaced = state.programs.get(id).map(|installed| &installed.release);
+    replaced
+        .filter(|replaced| {
+            replaced.layout == Layout::Mirror && replaced.path.is_same_file(&release.path)
+        })
+        .map(|replaced| folders::obstacles(&release.files, &replaced.files))
+        .unwrap_or_default()
+}
+
 fn owner_allows(state: &State, id: &str, path: &ToolPath) -> bool {
     state.owner_of(path).is_none_or(|owner| owner == id)
 }
@@ -611,12 +752,14 @@ fn check_ownership(
     }
     if release.is_folder() {
         let folder = store.resolve(path);
-        if let Some(inner) = folders::obstruction(&folder, &release.files)? {
+        if let Some(inner) =
+            folders::obstruction(&folder, &release.files, &obstacles(state, id, release), cancel)?
+        {
             let obstructed = format!("{path}/{inner}");
             return Err(Error::Obstructed(obstructed.trim_end_matches('/').to_owned()));
         }
         let ours = state.files_in(path);
-        return match folders::foreign_file(&folder, &release.files, &ours, cancel)? {
+        return match folders::foreign_file(&folder, release.contents(), &ours, cancel)? {
             Some(file) => Err(Error::ForeignFile(format!("{path}/{file}"))),
             None => Ok(()),
         };
@@ -641,7 +784,7 @@ fn check_ownership(
 
 fn is_intact(store: &Store, release: &Release, cancel: &AtomicBool) -> Result<bool> {
     if release.is_folder() {
-        return folders::is_intact(&store.resolve(&release.path), &release.files, cancel);
+        return folders::is_intact(&store.resolve(&release.path), release.contents(), cancel);
     }
     let hash = files::usable_hash(&store.resolve(&release.path), cancel)?;
     Ok(hash == Some(release.sha256))
@@ -664,10 +807,10 @@ mod tests {
         let target = |file_system: &str| {
             Target::new(PathBuf::from("X:\\"), file_system.into()).with_free_space(|_| Ok(u64::MAX))
         };
-        assert!(target("FAT32").check_capacity(FAT_MAX_FILE).is_ok());
-        let error = target("FAT32").check_capacity(FAT_MAX_FILE + 1).unwrap_err();
+        assert!(target("FAT32").check_capacity(2 * FAT_MAX_FILE, FAT_MAX_FILE).is_ok());
+        let error = target("FAT32").check_capacity(0, FAT_MAX_FILE + 1).unwrap_err();
         assert!(matches!(error, Error::FileTooLarge { .. }));
-        assert!(target("exFAT").check_capacity(FAT_MAX_FILE + 1).is_ok());
-        assert!(target("NTFS").check_capacity(FAT_MAX_FILE + 1).is_ok());
+        assert!(target("exFAT").check_capacity(0, FAT_MAX_FILE + 1).is_ok());
+        assert!(target("NTFS").check_capacity(0, FAT_MAX_FILE + 1).is_ok());
     }
 }

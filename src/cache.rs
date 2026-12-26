@@ -12,6 +12,7 @@ use crate::{
     drives::free_space,
     error::{Error, Result, size_text},
     files::{self, Progress},
+    folders::{self, Files, Item, SourceErrors},
     hash::Sha256,
     http::HttpClient,
     mirrors::Source,
@@ -21,6 +22,12 @@ use crate::{
 const EXTRA_VERSIONS: usize = 1;
 /// Mirrors only serve small tools, and the size inside their packages is untrusted.
 const MAX_PACKAGED_FILE: u64 = 256 * 1024 * 1024;
+
+pub struct Packed {
+    pub path: PathBuf,
+    pub sha256: Sha256,
+    pub files: Files,
+}
 
 /// Installers saved on this PC as `<program>/<SHA256>`.
 pub struct Cache {
@@ -142,6 +149,25 @@ impl Cache {
             return Err(Error::DamagedCopy);
         }
         self.keep(id, hash, temporary).map(drop)
+    }
+
+    /// Saves a folder as one package. The callback checks the source once it was completely read.
+    pub fn pack(
+        &self,
+        id: &str,
+        items: &[Item],
+        progress: Progress,
+        errors: SourceErrors,
+        check_source: impl FnOnce() -> Result<()>,
+        cancel: &AtomicBool,
+    ) -> Result<Packed> {
+        let mut temporary = self.temporary(id)?;
+        self.check_space(items.iter().fold(0, |total, item| total.saturating_add(item.size)))?;
+        let files = folders::pack(items, temporary.as_file_mut(), progress, errors, cancel)?;
+        check_source()?;
+        let sha256 = files::hash_from_disk(temporary.path(), cancel, &mut |_| {}, Error::LocalIo)?;
+        let path = self.keep(id, sha256, temporary)?;
+        Ok(Packed { path, sha256, files })
     }
 
     pub fn prune(&self, id: &str, in_use: &[Sha256]) {
