@@ -76,17 +76,54 @@ pub fn copy(
     read_error: impl Fn(io::Error) -> Error,
     write_error: fn(io::Error) -> Error,
 ) -> Result<()> {
+    transfer(source, target, cancel, progress, read_error, write_error)?;
+    target.sync_all().map_err(write_error)
+}
+
+/// Like `copy`, for a target that is not a file of its own.
+pub fn transfer(
+    source: &mut impl Read,
+    target: &mut impl Write,
+    cancel: &AtomicBool,
+    progress: Progress,
+    read_error: impl Fn(io::Error) -> Error,
+    write_error: fn(io::Error) -> Error,
+) -> Result<u64> {
     let mut block = aligned_block();
     let mut total = 0;
     loop {
         check_cancelled(cancel)?;
         let count = source.read(&mut block.0).map_err(&read_error)?;
         if count == 0 {
-            return target.sync_all().map_err(write_error);
+            return Ok(total);
         }
         target.write_all(&block.0[..count]).map_err(write_error)?;
         total += count as u64;
         progress(total);
+    }
+}
+
+/// Hashes what passes through it.
+pub struct Hashing<R> {
+    source: R,
+    hasher: sha2::Sha256,
+}
+
+impl<R> Hashing<R> {
+    pub fn new(source: R) -> Self {
+        Self { source, hasher: sha2::Sha256::new() }
+    }
+
+    pub fn finish(self) -> Sha256 {
+        <[u8; 32]>::from(self.hasher.finalize()).into()
+    }
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.source.read(buffer)?;
+        self.hasher.update(&buffer[..count]);
+        Ok(count)
     }
 }
 

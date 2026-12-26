@@ -1,5 +1,6 @@
 pub mod app;
 pub mod cache;
+pub mod clock;
 pub mod drives;
 pub mod engine;
 pub mod error;
@@ -9,6 +10,7 @@ pub mod folders;
 pub mod hash;
 pub mod http;
 pub mod index;
+pub mod local;
 pub mod manifest;
 pub mod mirrors;
 pub mod names;

@@ -4,28 +4,99 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Seek, Write},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
 
-use sha2::Digest;
-
 use crate::{
     error::{Error, Result, size_text},
-    files::{self, Progress},
+    files::{self, Hashing, Progress},
     hash::Sha256,
     names::is_safe_file_name,
     state::{FILE_ATTRIBUTE_REPARSE_POINT, InnerPath, rename_durably},
 };
 
-const MAX_SIZE: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_FILES: usize = 20_000;
+/// For packages that come from the internet.
+pub const MAX_DOWNLOADED_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_FILES: usize = 20_000;
 /// Every file wastes part of its last cluster, which reaches 64 KB on large drives.
 const CLUSTER: u64 = 64 * 1024;
 
 pub type Files = BTreeMap<InnerPath, Sha256>;
+
+#[derive(Clone, Copy)]
+pub struct Contents<'a> {
+    pub files: &'a Files,
+    /// Programs rewrite their settings, which belong to the user once they are copied.
+    pub keeps_settings: bool,
+}
+
+impl<'a> Contents<'a> {
+    pub fn is_settings(&self, path: &InnerPath) -> bool {
+        self.keeps_settings && path.is_settings()
+    }
+
+    fn checked(self) -> impl Iterator<Item = (&'a InnerPath, &'a Sha256)> {
+        self.files.iter().filter(move |(path, _)| !self.is_settings(path))
+    }
+}
+
+/// A file that goes into a package.
+pub struct Item {
+    pub path: InnerPath,
+    pub source: PathBuf,
+    pub size: u64,
+}
+
+/// How to explain what goes wrong with the files that are being packed.
+#[derive(Clone, Copy)]
+pub struct SourceErrors {
+    pub unreadable: fn(&Path, io::Error) -> Error,
+    /// The size is no longer the one it was listed with.
+    pub changed: fn(&Path) -> Error,
+}
+
+/// Writes a package that only depends on the names and the content, so equal folders have the same
+/// SHA256.
+pub fn pack(
+    items: &[Item],
+    target: impl Write + Seek,
+    progress: Progress,
+    SourceErrors { unreadable, changed }: SourceErrors,
+    cancel: &AtomicBool,
+) -> Result<Files> {
+    let zip_error = |error: zip::result::ZipError| Error::LocalIo(io::Error::other(error));
+    let mut writer = zip::ZipWriter::new(target);
+    let mut files = Files::new();
+    let mut done = 0;
+    for Item { path, source, size } in items {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .last_modified_time(zip::DateTime::default())
+            .large_file(*size >= u32::MAX.into());
+        writer.start_file(path.to_string(), options).map_err(zip_error)?;
+        let file = File::open(source).map_err(|error| unreadable(source, error))?;
+        // One byte more than expected is enough to notice that it grew.
+        let mut reader = Hashing::new(file.take(size + 1));
+        let copied = files::transfer(
+            &mut reader,
+            &mut writer,
+            cancel,
+            &mut |copied| progress(done + copied),
+            |error| unreadable(source, error),
+            Error::LocalIo,
+        )?;
+        if copied != *size {
+            return Err(changed(source));
+        }
+        done += size;
+        files.insert(path.clone(), reader.finish());
+    }
+    writer.finish().map_err(zip_error)?;
+    Ok(files)
+}
 
 struct Entry {
     index: usize,
@@ -37,10 +108,12 @@ pub struct Package {
     id: String,
     archive: zip::ZipArchive<File>,
     entries: Vec<Entry>,
+    /// Already on the USB with the same content.
+    unchanged: Files,
 }
 
 impl Package {
-    pub fn open(path: &Path, id: &str) -> Result<Self> {
+    pub fn open(path: &Path, id: &str, max_size: u64) -> Result<Self> {
         let file = File::open(path).map_err(Error::LocalIo)?;
         let mut archive = zip::ZipArchive::new(file).map_err(|error| invalid(id, error))?;
         let mut found = Vec::new();
@@ -69,19 +142,57 @@ impl Package {
         if let Some(entry) = entries.iter().find(|entry| !keys.insert(entry.path.key())) {
             return Err(invalid(id, format!("repeated file: {}", entry.path)));
         }
-        let package = Self { id: id.to_owned(), archive, entries };
-        if package.size() > MAX_SIZE {
+        let package = Self { id: id.to_owned(), archive, entries, unchanged: Files::new() };
+        if package.size() > max_size {
             return Err(invalid(id, format!("it declares {}", size_text(package.size()))));
         }
         Ok(package)
     }
 
+    /// Finds which files do not have to be copied again, given the ones that this app copied.
+    pub fn skip_unchanged(
+        &mut self,
+        folder: &Path,
+        copied: &Files,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let id = &self.id;
+        for Entry { index, path, size } in &self.entries {
+            let Some(hash) = copied.get(path) else { continue };
+            let entry = self.archive.by_index(*index).map_err(|error| invalid(id, error))?;
+            let mut source = Hashing::new(entry.take(*size));
+            files::transfer(
+                &mut source,
+                &mut io::sink(),
+                cancel,
+                &mut |_| {},
+                |error| invalid(id, error),
+                Error::LocalIo,
+            )?;
+            if source.finish() == *hash
+                && files::usable_hash(&path.resolve(folder), cancel)? == Some(*hash)
+            {
+                self.unchanged.insert(path.clone(), *hash);
+            }
+        }
+        Ok(())
+    }
+
+    fn pending(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|entry| !self.unchanged.contains_key(&entry.path))
+    }
+
+    /// Of the files that have to be copied.
     pub fn size(&self) -> u64 {
-        self.entries.iter().fold(0, |total, entry| total.saturating_add(entry.size))
+        self.pending().fold(0, |total, entry| total.saturating_add(entry.size))
+    }
+
+    pub fn largest_file(&self) -> u64 {
+        self.pending().map(|entry| entry.size).max().unwrap_or_default()
     }
 
     pub fn needed_space(&self) -> u64 {
-        self.size() + self.entries.len() as u64 * CLUSTER
+        self.size().saturating_add(self.pending().count() as u64 * CLUSTER)
     }
 
     pub fn extract(
@@ -93,14 +204,15 @@ impl Package {
     ) -> Result<Files> {
         let id = &self.id;
         fs::create_dir(folder).map_err(Error::UsbIo)?;
-        let mut extracted = Files::new();
+        let mut extracted = self.unchanged.clone();
         let mut done = 0;
-        for Entry { index, path, size } in &self.entries {
+        let is_pending = |entry: &&Entry| !self.unchanged.contains_key(&entry.path);
+        for Entry { index, path, size } in self.entries.iter().filter(is_pending) {
             let target = path.resolve(folder);
             create_parent(&target)?;
             let mut output = File::create_new(target).map_err(Error::UsbIo)?;
             let entry = self.archive.by_index(*index).map_err(|error| invalid(id, error))?;
-            let mut source = Hashing { source: entry.take(*size), hasher: sha2::Sha256::new() };
+            let mut source = Hashing::new(entry.take(*size));
             files::copy(
                 &mut source,
                 &mut output,
@@ -110,10 +222,10 @@ impl Package {
                 Error::UsbIo,
             )?;
             done += size;
-            extracted.insert(path.clone(), <[u8; 32]>::from(source.hasher.finalize()).into());
+            extracted.insert(path.clone(), source.finish());
         }
         done = 0;
-        for Entry { path, size, .. } in &self.entries {
+        for Entry { path, size, .. } in self.entries.iter().filter(is_pending) {
             let mut verified = |read| verifying(done + read);
             let target = path.resolve(folder);
             let hash = files::hash_from_disk(&target, cancel, &mut verified, Error::UsbIo)?;
@@ -126,19 +238,6 @@ impl Package {
     }
 }
 
-struct Hashing<R> {
-    source: R,
-    hasher: sha2::Sha256,
-}
-
-impl<R: Read> Read for Hashing<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.source.read(buffer)?;
-        self.hasher.update(&buffer[..count]);
-        Ok(count)
-    }
-}
-
 /// Length of the single top folder that some packages wrap everything in.
 fn common_root<'a>(mut names: impl Iterator<Item = &'a str>) -> usize {
     let Some((root, _)) = names.next().and_then(|name| name.split_once('/')) else { return 0 };
@@ -146,9 +245,8 @@ fn common_root<'a>(mut names: impl Iterator<Item = &'a str>) -> usize {
     if is_safe_file_name(root) && names.all(is_common) { root.len() + 1 } else { 0 }
 }
 
-/// Settings are ignored: programs rewrite them, and they belong to the user from then on.
-pub fn is_intact(folder: &Path, files: &Files, cancel: &AtomicBool) -> Result<bool> {
-    for (path, hash) in checked(files) {
+pub fn is_intact(folder: &Path, contents: Contents, cancel: &AtomicBool) -> Result<bool> {
+    for (path, hash) in contents.checked() {
         if files::usable_hash(&path.resolve(folder), cancel)? != Some(*hash) {
             return Ok(false);
         }
@@ -160,10 +258,10 @@ pub fn is_intact(folder: &Path, files: &Files, cancel: &AtomicBool) -> Result<bo
 pub fn can_finish(
     partial: &Path,
     folder: &Path,
-    files: &Files,
+    contents: Contents,
     cancel: &AtomicBool,
 ) -> Result<bool> {
-    for (path, hash) in checked(files) {
+    for (path, hash) in contents.checked() {
         if files::usable_hash(&path.resolve(partial), cancel)? != Some(*hash)
             && files::usable_hash(&path.resolve(folder), cancel)? != Some(*hash)
         {
@@ -198,12 +296,12 @@ pub fn obstruction(folder: &Path, files: &Files) -> Result<Option<String>> {
 /// The first file that exists, is not one of `ours` and has other content.
 pub fn foreign_file(
     folder: &Path,
-    files: &Files,
+    contents: Contents,
     ours: &HashSet<String>,
     cancel: &AtomicBool,
 ) -> Result<Option<InnerPath>> {
-    check_links(folder, files.keys())?;
-    for (path, hash) in checked(files) {
+    check_links(folder, contents.files.keys())?;
+    for (path, hash) in contents.checked() {
         let target = path.resolve(folder);
         if !ours.contains(&path.key())
             && exists(&target)?
@@ -215,18 +313,48 @@ pub fn foreign_file(
     Ok(None)
 }
 
+/// The files of a folder that was copied, to pack them again.
+pub fn items(folder: &Path, files: &Files) -> Result<Vec<Item>> {
+    check_links(folder, files.keys())?;
+    let item = |path: &InnerPath| {
+        let source = path.resolve(folder);
+        let size = fs::symlink_metadata(&source).map_err(Error::UsbIo)?.len();
+        Ok(Item { path: path.clone(), source, size })
+    };
+    files.keys().map(item).collect()
+}
+
+/// The first file that is about to be replaced and does not have the content that was copied.
+pub fn edited_file(
+    partial: &Path,
+    folder: &Path,
+    copied: &Files,
+    cancel: &AtomicBool,
+) -> Result<Option<InnerPath>> {
+    for (path, hash) in copied {
+        if exists(&path.resolve(partial))?
+            && files::usable_hash(&path.resolve(folder), cancel)?.is_some_and(|now| now != *hash)
+        {
+            return Ok(Some(path.clone()));
+        }
+    }
+    Ok(None)
+}
+
 /// Moves the files that are still in the partial copy, so it can be repeated after a failure.
-pub fn move_into(partial: &Path, folder: &Path, files: &Files) -> Result<()> {
+pub fn move_into(partial: &Path, folder: &Path, contents: Contents) -> Result<()> {
+    let files = contents.files;
     check_links(folder, files.keys())?;
     for path in files.keys() {
         check_not_in_use(&path.resolve(folder))
             .map_err(|error| Error::replacing(error, folder, path))?;
     }
     // Settings go first: `is_intact` ignores them, so recovery would not notice one left behind.
-    let (settings, others): (Vec<_>, Vec<_>) = files.keys().partition(|path| path.is_settings());
+    let (settings, others): (Vec<_>, Vec<_>) =
+        files.keys().partition(|path| contents.is_settings(path));
     for path in settings.into_iter().chain(others) {
         let (from, to) = (path.resolve(partial), path.resolve(folder));
-        if !exists(&from)? || (path.is_settings() && exists(&to)?) {
+        if !exists(&from)? || (contents.is_settings(path) && exists(&to)?) {
             continue;
         }
         create_parent(&to)?;
@@ -236,13 +364,14 @@ pub fn move_into(partial: &Path, folder: &Path, files: &Files) -> Result<()> {
 }
 
 /// Takes back the files that `move_into` had already moved, except the ones in `ours`.
-pub fn undo_move(partial: &Path, folder: &Path, files: &Files, ours: &HashSet<String>) {
+pub fn undo_move(partial: &Path, folder: &Path, contents: Contents, ours: &HashSet<String>) {
     let is_moved = |path: &InnerPath| exists(&path.resolve(partial)).is_ok_and(|exists| !exists);
-    if !partial.is_dir() || check_links(folder, files.keys()).is_err() {
+    if !partial.is_dir() || check_links(folder, contents.files.keys()).is_err() {
         return;
     }
     let never = AtomicBool::new(false);
-    let moved: BTreeSet<_> = checked(files)
+    let moved: BTreeSet<_> = contents
+        .checked()
         .filter(|(path, _)| !ours.contains(&path.key()) && is_moved(path))
         .filter(|(path, hash)| {
             files::usable_hash(&path.resolve(folder), &never)
@@ -250,28 +379,40 @@ pub fn undo_move(partial: &Path, folder: &Path, files: &Files, ours: &HashSet<St
         })
         .map(|(path, _)| path.clone())
         .collect();
-    delete(folder, moved);
+    delete(folder, moved, &Files::new());
 }
 
 /// Returns the files that could not be deleted. Folders stay while they contain anything else.
-pub fn delete(folder: &Path, mut files: BTreeSet<InnerPath>) -> BTreeSet<InnerPath> {
+/// One with a hash is forgotten instead when its content changed: it is no longer ours.
+pub fn delete(
+    folder: &Path,
+    mut files: BTreeSet<InnerPath>,
+    hashes: &Files,
+) -> BTreeSet<InnerPath> {
     if check_links(folder, files.iter()).is_err() {
         return files;
     }
     let parents = parents(folder, files.iter());
-    files.retain(|path| match fs::remove_file(path.resolve(folder)) {
-        Ok(()) => false,
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    let never = AtomicBool::new(false);
+    files.retain(|path| {
+        let target = path.resolve(folder);
+        if let Some(hash) = hashes.get(path) {
+            match files::usable_hash(&target, &never) {
+                Ok(Some(found)) if found == *hash => {}
+                Ok(_) => return false,
+                Err(_) => return true,
+            }
+        }
+        match fs::remove_file(target) {
+            Ok(()) => false,
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
     });
     for parent in parents.iter().rev() {
         // This only succeeds with an empty folder.
         let _ = fs::remove_dir(parent);
     }
     files
-}
-
-fn checked(files: &Files) -> impl Iterator<Item = (&InnerPath, &Sha256)> {
-    files.iter().filter(|(path, _)| !path.is_settings())
 }
 
 /// A folder always comes before the ones inside it.
@@ -340,7 +481,7 @@ mod tests {
             writer.write_all(b"content").unwrap();
         }
         writer.finish().unwrap();
-        let package = Package::open(&path, "Some.App")?;
+        let package = Package::open(&path, "Some.App", MAX_DOWNLOADED_SIZE)?;
         Ok(package.entries.iter().map(|entry| entry.path.to_string()).collect())
     }
 

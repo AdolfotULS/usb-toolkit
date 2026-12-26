@@ -10,6 +10,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     error::{Error, Result},
+    local::LocalTool,
     names::is_valid_package_id,
     starter::PROGRAMS,
 };
@@ -20,6 +21,8 @@ pub struct Selection {
     /// Only the starter programs whose mark differs from the initial one.
     changed: BTreeMap<String, bool>,
     custom: BTreeMap<String, CustomProgram>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    local: BTreeMap<String, LocalTool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,19 +36,27 @@ impl Selection {
         if let Some(program) = self.custom.get(id) {
             return program.selected;
         }
+        if let Some(tool) = self.local.get(id) {
+            return tool.selected;
+        }
         let initial = PROGRAMS.iter().any(|program| program.id == id && program.selected);
         self.changed.get(id).copied().unwrap_or(initial)
     }
 
     pub fn set_selected(&mut self, id: &str, selected: bool) {
-        match self.custom.get_mut(id) {
-            Some(program) => program.selected = selected,
-            None => _ = self.changed.insert(id.to_owned(), selected),
+        if let Some(program) = self.custom.get_mut(id) {
+            program.selected = selected;
+        } else if let Some(tool) = self.local.get_mut(id) {
+            tool.selected = selected;
+        } else {
+            self.changed.insert(id.to_owned(), selected);
         }
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        self.custom.contains_key(id) || PROGRAMS.iter().any(|program| program.id == id)
+        self.custom.contains_key(id)
+            || self.local.contains_key(id)
+            || PROGRAMS.iter().any(|program| program.id == id)
     }
 
     pub fn add(&mut self, id: &str, name: &str) {
@@ -57,6 +68,36 @@ impl Selection {
 
     pub fn remove(&mut self, id: &str) {
         self.custom.remove(id);
+        self.local.remove(id);
+    }
+
+    /// Whether the user added it, so it can be removed from the list.
+    pub fn is_custom(&self, id: &str) -> bool {
+        self.custom.contains_key(id) || self.local.contains_key(id)
+    }
+
+    /// Fails when another tool has the same folder on the USB.
+    pub fn add_local(&mut self, tool: LocalTool) -> Result<()> {
+        let id = tool.id();
+        match self.local.get(&id) {
+            Some(known) if known.source != tool.source => Err(Error::InvalidSource {
+                path: tool.source.display().to_string(),
+                detail: format!("there is already a tool called {}", known.name),
+            }),
+            Some(_) => Ok(()),
+            None => {
+                self.local.insert(id, tool);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn local(&self) -> impl Iterator<Item = (&str, &LocalTool)> {
+        self.local.iter().map(|(id, tool)| (id.as_str(), tool))
+    }
+
+    pub fn find_local(&self, id: &str) -> Option<&LocalTool> {
+        self.local.get(id)
     }
 
     pub fn custom(&self) -> impl Iterator<Item = (&str, &CustomProgram)> {
@@ -86,6 +127,7 @@ impl SelectionFile {
             return Err(Error::DamagedSelection);
         };
         selection.custom.retain(|id, _| is_valid_package_id(id));
+        selection.local.retain(|id, tool| tool.is_valid(id));
         Ok(selection)
     }
 
@@ -129,6 +171,39 @@ mod tests {
         assert!(!loaded.is_selected("7zip.7zip"));
         assert!(loaded.is_selected("Some.App"));
         assert_eq!(loaded.custom().count(), 1);
+    }
+
+    #[test]
+    fn reads_a_selection_of_the_first_stage() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("selection.json");
+        let content = r#"{"changed":{"7zip.7zip":false},
+            "custom":{"Some.App":{"name":"Some app","selected":true}}}"#;
+        fs::write(&path, content).unwrap();
+        let selection = SelectionFile::new(path).load().unwrap();
+        assert!(!selection.is_selected("7zip.7zip") && selection.is_selected("Some.App"));
+    }
+
+    #[test]
+    fn local_tools_need_different_names_and_a_matching_id() {
+        let folder = tempfile::tempdir().unwrap();
+        let (first, second) = (folder.path().join("a.exe"), folder.path().join("a.cmd"));
+        fs::write(&first, "1").unwrap();
+        fs::write(&second, "2").unwrap();
+        let mut selection = Selection::default();
+        let tool = LocalTool::new(first).unwrap();
+        let id = tool.id();
+        selection.add_local(tool.clone()).unwrap();
+        selection.add_local(tool).unwrap();
+        assert!(selection.add_local(LocalTool::new(second).unwrap()).is_err());
+        assert!(selection.is_selected(&id));
+
+        let file = SelectionFile::new(folder.path().join("selection.json"));
+        file.save(&selection).unwrap();
+        assert_eq!(file.load().unwrap(), selection);
+        let forged = fs::read_to_string(&file.0).unwrap().replace("\"a\"", "\"../a\"");
+        fs::write(&file.0, forged).unwrap();
+        assert_eq!(file.load().unwrap(), Selection::default());
     }
 
     #[test]

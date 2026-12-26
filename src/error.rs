@@ -97,6 +97,32 @@ pub enum Error {
         "The previous version of {0} is not saved on this PC. Use the PC that updated this USB drive or download it from the official website."
     )]
     PreviousNotCached(String),
+    #[error(
+        "{0} was changed on the USB drive, so it was left as it is. Press “Replace…” in its row to overwrite those changes, or copy them somewhere else first."
+    )]
+    ModifiedOnUsb(String),
+    #[error(
+        "The programs on the USB drive have too many files to register. Nothing was changed; use fewer files, for example by compressing a folder into one file."
+    )]
+    RegistryFull,
+    #[error(
+        "Could not read {path}: {detail}. The copy on the USB drive, if any, is kept. Check that it still exists and is not open in another program, then press “Check again”."
+    )]
+    SourceUnavailable { path: String, detail: String },
+    #[error(
+        "{0} changed while it was being read, so nothing was changed on the USB drive. Wait until nothing is writing to it and try again."
+    )]
+    SourceChanged(String),
+    #[error(
+        "{0} is a link to another location and links are not followed. Replace it with the real file or folder, or choose another one."
+    )]
+    SourceIsLink(String),
+    #[error(
+        "{0} is on the same USB drive it would be copied to, or contains it. Choose a file or folder on this PC."
+    )]
+    SourceOnUsb(String),
+    #[error("{path} cannot be added: {detail}. Rename it or choose another one.")]
+    InvalidSource { path: String, detail: String },
     #[error("The USB drive was removed before the operation finished. Reconnect it and try again.")]
     UsbRemoved,
     #[error("{0} is not in the program index. Refresh the index or unselect the program.")]

@@ -94,7 +94,7 @@ impl Bench {
     }
 
     fn roll_back(&self) -> Result<()> {
-        self.engine.roll_back(&self.target, ID, &mut |_| {}, &self.cancel).map(drop)
+        self.engine.roll_back(&self.target, ID, false, &mut |_| {}, &self.cancel).map(drop)
     }
 
     fn found(&self, id: &str) -> Option<Found> {
@@ -695,7 +695,7 @@ fn extracts_updates_and_restores_a_folder_without_touching_other_files() {
 
     let found = bench.found(FOLDER_ID).unwrap();
     assert!(found.intact && found.can_roll_back);
-    bench.engine.roll_back(&bench.target, FOLDER_ID, &mut |_| {}, &bench.cancel).unwrap();
+    bench.engine.roll_back(&bench.target, FOLDER_ID, false, &mut |_| {}, &bench.cancel).unwrap();
     assert_eq!(bench.read_inner("app.exe"), "app 1");
     assert_eq!(bench.read_inner("old/b.dll"), "b");
     assert!(!bench.inner("new").exists());
@@ -874,7 +874,7 @@ fn restoring_without_the_newer_package_does_not_offer_the_same_version_again() {
     let second = bench.install_folder("2.0", SECOND);
     let cached = bench.pc.path().join(FOLDER_ID).join(second.to_string());
     fs::remove_file(cached).unwrap();
-    bench.engine.roll_back(&bench.target, FOLDER_ID, &mut |_| {}, &bench.cancel).unwrap();
+    bench.engine.roll_back(&bench.target, FOLDER_ID, false, &mut |_| {}, &bench.cancel).unwrap();
     let found = bench.found(FOLDER_ID).unwrap();
     assert_eq!(found.installed.release.version, "1.0");
     assert!(found.installed.previous.is_none() && !found.can_roll_back);

@@ -9,7 +9,7 @@ use crate::{
     drives::Drive,
     engine::{Phase, Progress, Status},
     error::{Error, size_text},
-    session::{Activity, Row, Session},
+    session::{Activity, Pick, Row, Session},
     starter::Group,
 };
 
@@ -19,13 +19,26 @@ const ACTION_WIDTH: f32 = 150.0;
 const SEARCH_HEIGHT: f32 = 200.0;
 
 pub enum App {
-    Ready { session: Box<Session>, query: String },
+    Ready { session: Box<Session>, view: View },
     Blocked(String),
+}
+
+/// What the user is doing in the window and the session does not need to know.
+#[derive(Default)]
+pub struct View {
+    query: String,
+    confirming: Option<Confirmation>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Confirmation {
+    Replace(String),
+    Restore(String),
 }
 
 impl App {
     pub fn new(session: Session) -> Self {
-        Self::Ready { session: Box::new(session), query: String::new() }
+        Self::Ready { session: Box::new(session), view: View::default() }
     }
 }
 
@@ -38,7 +51,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         match self {
-            Self::Ready { session, query } => show(session, query, ui),
+            Self::Ready { session, view } => show(session, view, ui),
             Self::Blocked(message) => {
                 egui::CentralPanel::default().show(ui, |ui| ui.label(message.as_str()));
             }
@@ -46,7 +59,7 @@ impl eframe::App for App {
     }
 }
 
-fn show(session: &mut Session, query: &mut String, ui: &mut Ui) {
+fn show(session: &mut Session, view: &mut View, ui: &mut Ui) {
     egui::Panel::top("source").show(ui, |ui| {
         ui.add_space(6.0);
         show_drive(session, ui);
@@ -60,9 +73,10 @@ fn show(session: &mut Session, query: &mut String, ui: &mut Ui) {
     });
     egui::CentralPanel::default().show(ui, |ui| {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            show_search(session, query, ui);
+            show_search(session, &mut view.query, ui);
+            show_local_buttons(session, ui);
             for group in Group::ALL {
-                show_group(session, group, ui);
+                show_group(session, view, group, ui);
             }
         });
     });
@@ -253,7 +267,20 @@ fn show_search(session: &mut Session, query: &mut String, ui: &mut Ui) {
     }
 }
 
-fn show_group(session: &mut Session, group: Group, ui: &mut Ui) {
+fn show_local_buttons(session: &mut Session, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.label("Add from this PC");
+        let hint = "It is copied to Tools\\Custom, and “Update all” copies its changes";
+        for (text, what) in [("File…", Pick::File), ("Folder…", Pick::Folder)] {
+            let button = ui.add_enabled(!session.is_picking(), Button::new(text));
+            if button.on_hover_text(hint).clicked() {
+                session.pick_local(what);
+            }
+        }
+    });
+}
+
+fn show_group(session: &mut Session, view: &mut View, group: Group, ui: &mut Ui) {
     let rows = session.rows(group);
     if rows.is_empty() {
         return;
@@ -267,11 +294,11 @@ fn show_group(session: &mut Session, group: Group, ui: &mut Ui) {
     });
     for row in rows {
         ui.separator();
-        show_row(session, &row, ui);
+        show_row(session, view, &row, ui);
     }
 }
 
-fn show_row(session: &mut Session, row: &Row, ui: &mut Ui) {
+fn show_row(session: &mut Session, view: &mut View, row: &Row, ui: &mut Ui) {
     let height = ui.spacing().interact_size.y;
     let fixed = VERSION_WIDTH + STATUS_WIDTH + ACTION_WIDTH + 3.0 * ui.spacing().item_spacing.x;
     let name_width = (ui.available_width() - fixed).max(120.0);
@@ -289,14 +316,56 @@ fn show_row(session: &mut Session, row: &Row, ui: &mut Ui) {
             ui.set_min_width(STATUS_WIDTH);
             show_status(row, ui);
         });
-        show_row_action(session, row, ui);
+        show_row_action(session, view, row, ui);
     });
-    if let Some(notice) = row.notice {
+    for notice in &row.notices {
         ui.label(notice);
     }
     if let Some(error) = &row.error {
         show_error(error, ui);
     }
+    if row.needs_confirmation {
+        show_changes(session, view, row, ui);
+    }
+}
+
+/// The user may have edited these files on the USB, so nothing replaces them without asking.
+fn show_changes(session: &mut Session, view: &mut View, row: &Row, ui: &mut Ui) {
+    let is_ready = !session.is_busy();
+    let replace = Confirmation::Replace(row.id.clone());
+    let restore = Confirmation::Restore(row.id.clone());
+    let (question, action) = match &view.confirming {
+        Some(current) if *current == replace => (
+            "Replace it with the copy on this PC? The changes on the USB drive will be lost.",
+            "Replace",
+        ),
+        Some(current) if *current == restore => {
+            ("Restore the previous version? The changes on the USB drive will be lost.", "Restore")
+        }
+        _ => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("It was changed on the USB drive after it was copied.");
+                let button = Button::new("Replace…");
+                if row.is_listed && ui.add_enabled(is_ready, button).clicked() {
+                    view.confirming = Some(replace);
+                }
+            });
+            return;
+        }
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(question);
+        if ui.add_enabled(is_ready, Button::new(action)).clicked() {
+            match view.confirming.take() {
+                Some(Confirmation::Replace(id)) => session.replace_changes(&id),
+                Some(Confirmation::Restore(id)) => session.roll_back(&id, true),
+                None => {}
+            }
+        }
+        if ui.button("Keep the changes").clicked() {
+            view.confirming = None;
+        }
+    });
 }
 
 fn show_name(session: &mut Session, row: &Row, ui: &mut Ui) {
@@ -334,13 +403,15 @@ fn show_status(row: &Row, ui: &mut Ui) {
         (_, Some(Status::Outdated)) => _ = ui.colored_label(warning, "Outdated"),
         (_, Some(Status::Unknown)) => {
             ui.label("Unknown").on_hover_text(
-                "The file is intact, but the latest version is not known. Refresh the index.",
+                "The copy is intact, but the latest version is not known. Refresh the index or check that the original is available.",
             );
         }
         (_, Some(Status::Modified)) => {
-            ui.colored_label(error, "Modified").on_hover_text(
-                "The file is missing, unreadable or not the one that was copied. “Apply selection” replaces it.",
-            );
+            ui.colored_label(error, "Modified").on_hover_text(if row.needs_confirmation {
+                "Some file is missing, unreadable or not the one that was copied"
+            } else {
+                "The file is missing, unreadable or not the one that was copied. “Apply selection” replaces it."
+            });
         }
     }
 }
@@ -348,6 +419,7 @@ fn show_status(row: &Row, ui: &mut Ui) {
 fn show_progress(progress: Progress, ui: &mut Ui) {
     let phase = match progress.phase {
         Phase::ReadingManifest => "Reading manifest",
+        Phase::ReadingSource => "Reading files",
         Phase::Downloading => "Downloading",
         Phase::SavingPrevious => "Saving previous",
         Phase::Copying => "Copying",
@@ -370,7 +442,7 @@ fn show_progress(progress: Progress, ui: &mut Ui) {
     }
 }
 
-fn show_row_action(session: &mut Session, row: &Row, ui: &mut Ui) {
+fn show_row_action(session: &mut Session, view: &mut View, row: &Row, ui: &mut Ui) {
     let is_ready = !session.is_busy();
     if let Some(previous) = &row.previous {
         let button = Button::new(format!("Restore {previous}")).truncate();
@@ -379,7 +451,11 @@ fn show_row_action(session: &mut Session, row: &Row, ui: &mut Ui) {
             .on_hover_text("Copies the previous version saved on this PC to the USB drive")
             .clicked()
         {
-            session.roll_back(&row.id);
+            if row.needs_confirmation {
+                view.confirming = Some(Confirmation::Restore(row.id.clone()));
+            } else {
+                session.roll_back(&row.id, false);
+            }
         }
     } else if row.is_custom && row.installed.is_none() {
         let button = ui.add_enabled(is_ready, Button::new("Remove"));

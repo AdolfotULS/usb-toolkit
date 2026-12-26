@@ -15,7 +15,7 @@ use crate::{
     error::{Error, Result},
     feeds::{Feeds, ORIGINS, Origin},
     http::HttpClient,
-    names::{is_valid_package_id, is_valid_version},
+    names::{is_own_id, is_valid_package_id, is_valid_version},
     starter::PROGRAMS,
 };
 
@@ -244,8 +244,11 @@ fn read_packages(database: &Path) -> rusqlite::Result<Vec<Package>> {
         let search_text = format!("{id}\n{name}\n{moniker}").to_lowercase();
         Ok(Package { id, name, version: row.get(3)?, search_text })
     })?;
-    let is_valid =
-        |package: &Package| is_valid_package_id(&package.id) && is_valid_version(&package.version);
+    let is_valid = |package: &Package| {
+        is_valid_package_id(&package.id)
+            && !is_own_id(&package.id)
+            && is_valid_version(&package.version)
+    };
     rows.filter(|row| row.as_ref().map_or(true, is_valid)).collect()
 }
 
@@ -276,6 +279,7 @@ mod tests {
         let catalog = catalog(&[
             ("Good.App", "Good", "1.0"),
             ("..\\..\\evil", "Evil", "1.0"),
+            ("USB-toolkit.local.1", "Evil", "1.0"),
             ("Evil.Version", "Evil", "1/../../x"),
         ]);
         assert_eq!(catalog.packages.len(), 1);
