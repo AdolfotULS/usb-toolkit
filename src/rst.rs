@@ -23,7 +23,7 @@ use crate::{
     folders::{Item, MAX_FILES, SourceErrors},
     hash::Sha256,
     names::{OWN_ID_PREFIX, is_valid_version},
-    signature,
+    signature::{self, Details},
     starter::Group,
     state::{FILE_ATTRIBUTE_REPARSE_POINT, InnerPath, RST_FOLDER, ToolPath},
     version,
@@ -94,7 +94,7 @@ type Extract = dyn Fn(&Path, &Path, &AtomicBool) -> Result<u32> + Send + Sync;
 /// What Windows does with a setup file; tests replace it because Intel's files are not public.
 #[derive(Clone)]
 pub struct Tools {
-    /// Checks the signature and returns the version inside the file.
+    /// Checks the signature and the product, and returns the version that the file says.
     pub inspect: Arc<Inspect>,
     /// Extracts the drivers to a folder that does not exist yet and returns the exit code.
     pub extract: Arc<Extract>,
@@ -111,10 +111,27 @@ fn inspect(file: &File, path: &Path) -> Result<String> {
     if signer != SIGNER {
         return Err(Error::OtherSigner { path: path.display().to_string(), signer });
     }
-    signature::file_version(path).ok_or_else(|| Error::InvalidSetup {
+    let invalid = |detail: &str| Error::InvalidSetup {
         path: path.display().to_string(),
-        detail: "it does not say its version".into(),
-    })
+        detail: detail.into(),
+    };
+    let details = Details::read(path).ok_or_else(|| invalid("it does not say what it is"))?;
+    // Another program of Intel would ignore the option to extract and do its own work.
+    if !is_setup(details.text("ProductName"), details.text("OriginalFilename")) {
+        return Err(invalid("Intel signed it, but it is not the Intel RST setup"));
+    }
+    // The numeric version is the one of the installer technology, not the one that Intel publishes.
+    let published = details.text("ProductVersion").filter(|version| is_valid_version(version));
+    published
+        .or_else(|| details.file_version())
+        .ok_or_else(|| invalid("it does not say its version"))
+}
+
+fn is_setup(product: Option<String>, original_name: Option<String>) -> bool {
+    // Intel separates the words with spaces that do not break.
+    let product = product.map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "));
+    product.is_some_and(|name| name.ends_with("Rapid Storage Technology"))
+        || original_name.is_some_and(|name| name.eq_ignore_ascii_case("SetupRST.exe"))
 }
 
 fn extract(setup: &Path, folder: &Path, cancel: &AtomicBool) -> Result<u32> {
@@ -146,7 +163,7 @@ impl Tools {
         fs::copy(source, &setup).map_err(|error| unavailable(source, error))?;
         files::check_cancelled(cancel)?;
         let file = open_locked(&setup).map_err(Error::LocalIo)?;
-        let version = (self.inspect)(&file, &setup).map_err(|error| error.about(source))?;
+        (self.inspect)(&file, &setup).map_err(|error| error.about(source))?;
         let extracted = folder.path().join("drivers");
         let code = (self.extract)(&setup, &extracted, cancel)?;
         // Until here nobody could replace the file that was checked.
@@ -157,8 +174,8 @@ impl Tools {
         if code != 0 {
             return Err(Error::InvalidDrivers(format!("the setup ended with code {code}")));
         }
-        let drivers = Drivers::read(&extracted)?;
-        let version = drivers.version_for(version);
+        // The setup has a version of its own, which can even be lower than an older one.
+        let Drivers { items, version } = Drivers::read(&extracted)?;
         let major = major_of(&version)?;
         if let Some(newer) = imported.get(&major)
             && version::compare(&version, newer).is_lt()
@@ -169,8 +186,7 @@ impl Tools {
             unreadable: |_, error| Error::LocalIo(error),
             changed: |path| Error::SourceChanged(path.display().to_string()),
         };
-        let packed =
-            cache.pack(&id_of(major), &drivers.items, &mut |_| {}, errors, || Ok(()), cancel)?;
+        let packed = cache.pack(&id_of(major), &items, &mut |_| {}, errors, || Ok(()), cancel)?;
         Ok(Branch { major, version, sha256: packed.sha256, selected: true })
     }
 }
@@ -285,12 +301,6 @@ impl Drivers {
         }
         items.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(Self { items, version })
-    }
-
-    /// Some setups have a version of their own, and the branch has to be the one of the drivers.
-    fn version_for(&self, setup: String) -> String {
-        let is_same = major_of(&setup).ok() == major_of(&self.version).ok();
-        if is_same { setup } else { self.version.clone() }
     }
 }
 
@@ -544,4 +554,24 @@ fn fields(value: &str) -> Vec<String> {
         }
     }
     fields.into_iter().map(|field| field.trim().to_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_setup_of_intel_rst_can_run() {
+        let is_setup =
+            |product: &str, name: &str| is_setup(Some(product.into()), Some(name.into()));
+        assert!(is_setup("Intel®\u{a0}Rapid\u{a0}Storage\u{a0}Technology", "Setup.exe"));
+        assert!(is_setup("Intel(R) Rapid Storage Technology", "Setup.exe"));
+        assert!(is_setup("Other", "setuprst.exe"));
+        assert!(!is_setup(
+            "Intel(R) Rapid Storage Technology Management Service",
+            "RstMwService.exe"
+        ));
+        assert!(!is_setup("Intel(R) Optane(TM) Memory Service", "iaStorAfsService.exe"));
+        assert!(!super::is_setup(None, None));
+    }
 }

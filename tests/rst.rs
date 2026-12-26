@@ -302,7 +302,8 @@ fn reads_other_shapes_of_the_extracted_folder() {
     };
     let mut bench = Bench::new();
     // The version of the setup is not the one of the drivers.
-    let branch = bench.import_with(&tools(change), "1.0.0.5").unwrap();
+    let own_version = Tools { inspect: Arc::new(|_, _| Ok("20.0.0.21".into())), ..tools(change) };
+    let branch = bench.import_with(&own_version, "20.2.1.1016").unwrap();
     assert_eq!((branch.major, branch.version.as_str()), (20, "20.2.1.1020"));
     let found = bench.install(bench.usb.path(), &branch).unwrap();
     let files = found.installed.release.files.into_keys().map(String::from);
@@ -364,11 +365,11 @@ fn a_locked_program_can_still_run() {
 }
 
 /// Runs Intel's own setup, so Windows asks for administrator permission once for each file:
-/// `cargo test --test rst -- --ignored`
+/// `cargo test --test rst extracts_the_real_setups -- --ignored --nocapture`
 #[test]
-#[ignore = "needs the files of Intel in Documents\\RST and the permission of the user"]
+#[ignore = "needs setups of Intel in the folder RST_SETUPS and the permission of the user"]
 fn extracts_the_real_setups() {
-    let folder = Path::new(&env::var_os("USERPROFILE").unwrap()).join("Documents/RST");
+    let folder = PathBuf::from(env::var_os("RST_SETUPS").expect("set RST_SETUPS to a folder"));
     let setups: Vec<_> = fs::read_dir(&folder)
         .into_iter()
         .flatten()
@@ -403,6 +404,14 @@ fn copy_folder(from: &Path, to: &Path) {
     }
 }
 
+fn programs(folder: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path());
+    entries
+        .flat_map(|path| if path.is_dir() { programs(&path) } else { vec![path] })
+        .filter(|path| path.extension().is_some_and(|extension| extension == "exe"))
+        .collect()
+}
+
 /// Each folder inside `RST_DRIVERS` has what one setup extracted. It is only read:
 /// `cargo test --test rst reads_the_real_drivers -- --ignored --nocapture`
 #[test]
@@ -414,8 +423,11 @@ fn reads_the_real_drivers() {
     for entry in fs::read_dir(&root).unwrap() {
         let source = entry.unwrap().path();
         println!("{}", source.display());
+        for program in programs(&source) {
+            let error = Tools::default().check(&program).unwrap_err();
+            assert!(matches!(error, Error::InvalidSetup { .. }), "{error}");
+        }
         let tools = Tools {
-            // No branch has this version, so the one of the drivers is used.
             inspect: Arc::new(|_, _| Ok("1.0.0.0".into())),
             extract: Arc::new(move |_, folder, _| {
                 copy_folder(&source, folder);

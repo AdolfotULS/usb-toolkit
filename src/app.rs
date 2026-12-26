@@ -382,13 +382,13 @@ fn show_import_step(session: &mut Session, ui: &mut Ui) {
     if import.setups.is_empty() {
         return;
     }
-    ui.label("These files are signed by Intel:");
+    ui.label("These are Intel RST setups signed by Intel:");
     for setup in &import.setups {
         let name = setup.path.file_name().unwrap_or_default().to_string_lossy();
         ui.label(format!("{name}, version {}", setup.version));
     }
     ui.label(
-        "To extract the drivers, each one has to run and Windows will ask for administrator permission. The app asks the setup only to extract, not to install. Continue only if all of them are Intel RST setups, because another Intel program could install itself.",
+        "To extract the drivers, each one has to run and Windows will ask for administrator permission. The app asks the setup only to extract, not to install.",
     );
     ui.horizontal(|ui| {
         if ui.button("Extract drivers").clicked() {

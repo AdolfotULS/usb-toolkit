@@ -1,8 +1,6 @@
 //! Who signed an executable file and which version it says it is. Nothing here runs the file.
 
-use std::{
-    ffi::c_void, fs::File, os::windows::io::AsRawHandle, path::Path, ptr, slice::from_raw_parts,
-};
+use std::{ffi::c_void, fs::File, os::windows::io::AsRawHandle, path::Path, ptr};
 
 use windows::{
     Win32::{
@@ -25,7 +23,7 @@ use windows::{
             GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
         },
     },
-    core::{HRESULT, HSTRING, PCWSTR, s, w},
+    core::{HRESULT, HSTRING, PCWSTR, s},
 };
 
 use crate::error::{Error, Result};
@@ -133,32 +131,65 @@ fn attribute(certificate: &CERT_CONTEXT) -> Option<String> {
     Some(name).filter(|name| !name.is_empty())
 }
 
-/// The numeric version in the resources of the file.
-pub fn file_version(path: &Path) -> Option<String> {
-    let name = HSTRING::from(path);
-    // SAFETY: the buffer has the size that Windows asked for, and the value is copied from inside
-    // it after checking its length.
-    let info = unsafe {
-        let size = GetFileVersionInfoSizeW(&name, None);
-        if size == 0 {
-            return None;
+/// What a file says about itself in its version resource.
+pub struct Details(Vec<u8>);
+
+impl Details {
+    pub fn read(path: &Path) -> Option<Self> {
+        let name = HSTRING::from(path);
+        // SAFETY: the buffer has the size that Windows asked for.
+        unsafe {
+            let size = GetFileVersionInfoSizeW(&name, None);
+            if size == 0 {
+                return None;
+            }
+            let mut buffer = vec![0_u8; size as usize];
+            GetFileVersionInfoW(&name, None, size, buffer.as_mut_ptr().cast()).ok()?;
+            Some(Self(buffer))
         }
-        let mut buffer = vec![0_u8; size as usize];
-        GetFileVersionInfoW(&name, None, size, buffer.as_mut_ptr().cast()).ok()?;
+    }
+
+    /// Where a value starts and its length: characters in a text, bytes in the others.
+    fn value(&self, name: &str) -> Option<(*const u8, usize)> {
         let (mut value, mut length) = (ptr::null_mut(), 0);
-        let is_found =
-            VerQueryValueW(buffer.as_ptr().cast(), w!("\\"), &mut value, &mut length).as_bool();
-        if !is_found || value.is_null() || (length as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        // SAFETY: the buffer was filled by Windows and outlives the call.
+        let is_found = unsafe {
+            VerQueryValueW(self.0.as_ptr().cast(), &HSTRING::from(name), &mut value, &mut length)
+        };
+        let is_usable = is_found.as_bool() && !value.is_null();
+        is_usable.then_some((value.cast_const().cast(), length as usize))
+    }
+
+    pub fn file_version(&self) -> Option<String> {
+        let (value, length) = self.value("\\")?;
+        if length < size_of::<VS_FIXEDFILEINFO>() {
             return None;
         }
-        let bytes = from_raw_parts(value.cast::<u8>(), size_of::<VS_FIXEDFILEINFO>());
-        ptr::read_unaligned(bytes.as_ptr().cast::<VS_FIXEDFILEINFO>())
-    };
-    let (high, low) = (info.dwFileVersionMS, info.dwFileVersionLS);
-    let part = |value: u32| [value >> 16, value & 0xffff];
-    let [major, minor] = part(high);
-    let [build, revision] = part(low);
-    (major > 0).then(|| format!("{major}.{minor}.{build}.{revision}"))
+        // SAFETY: the value is inside the buffer and has at least this size.
+        let info = unsafe { ptr::read_unaligned(value.cast::<VS_FIXEDFILEINFO>()) };
+        let part = |value: u32| [value >> 16, value & 0xffff];
+        let [major, minor] = part(info.dwFileVersionMS);
+        let [build, revision] = part(info.dwFileVersionLS);
+        (major > 0).then(|| format!("{major}.{minor}.{build}.{revision}"))
+    }
+
+    /// A text such as `ProductName`, in the first language of the file.
+    pub fn text(&self, name: &str) -> Option<String> {
+        let (value, length) = self.value("\\VarFileInfo\\Translation")?;
+        if length < size_of::<[u16; 2]>() {
+            return None;
+        }
+        // SAFETY: the value is inside the buffer and has at least this size.
+        let [language, page] = unsafe { ptr::read_unaligned(value.cast::<[u16; 2]>()) };
+        let path = format!("\\StringFileInfo\\{language:04x}{page:04x}\\{name}");
+        let (value, length) = self.value(&path)?;
+        // SAFETY: Windows gives the length of the text in characters of 16 bits.
+        let units = (0..length)
+            .map(|index| unsafe { ptr::read_unaligned(value.cast::<u16>().add(index)) })
+            .take_while(|unit| *unit != 0);
+        let text = String::from_utf16(&units.collect::<Vec<_>>()).ok()?;
+        Some(text.trim().to_owned()).filter(|text| !text.is_empty())
+    }
 }
 
 #[cfg(test)]
@@ -206,9 +237,12 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_version_inside_the_file() {
-        let version = file_version(&signed_by_microsoft()).unwrap();
+    fn reads_what_a_file_says_about_itself() {
+        let details = Details::read(&signed_by_microsoft()).unwrap();
+        let version = details.file_version().unwrap();
         assert_eq!(version.split('.').count(), 4, "{version}");
-        assert_eq!(file_version(&env::current_exe().unwrap()), None);
+        assert_eq!(details.text("ProductName").unwrap(), "Microsoft Edge");
+        assert_eq!(details.text("Missing"), None);
+        assert!(Details::read(&env::current_exe().unwrap()).is_none());
     }
 }

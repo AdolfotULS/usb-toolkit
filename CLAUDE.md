@@ -36,10 +36,11 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - The chosen file is remembered as a name with a mark in place of the version. When no file matches exactly, the user chooses again: a guess could install the file of another platform, and `win10` is never taken for version 1.0.
 - Release tags have no common format, so the status compares the SHA256 and the layout, not the version.
 - Intel answers 403 to this app, so the user downloads `SetupRST.exe`. No unofficial copies are used.
-- `SetupRST.exe -extractdrivers` is the only program that this app runs, because no way to extract it without running it is known. It needs a valid signature of Intel Corporation and the confirmation of the user. A copy alone in a new folder is checked and stays open without write sharing until it ends, so it cannot be replaced in between. The app itself never needs administrator.
+- `SetupRST.exe -extractdrivers` is the only program that this app runs, because no way to extract it without running it is known. It needs a valid signature of Intel Corporation, the product or original file name of the RST setup, and the confirmation of the user. A copy alone in a new folder is checked and stays open without write sharing until it ends, so it cannot be replaced in between. The app itself never needs administrator.
 - A revoked certificate is rejected. When the revocation cannot be checked, for example without internet, the signature is accepted as Windows does.
 - An import only needs the PC. Every storage `.inf` for 64 bits has to have its `.cat` and all its `SourceDisksFiles`; one incomplete driver rejects the whole import. Drivers for other devices are left out. A setup that ends with an error code is rejected too, because what it wrote can look complete.
 - Every RST branch is a program (`usb-toolkit.rst.<major>`) in `Drivers/Intel RST/<major>`, the only path with two levels. Its status is `Imported`, never `UpToDate`, because the app cannot know what Intel published. An import never replaces a newer version on the USB, even a damaged one, and the last import of each branch is never pruned from the cache, because it cannot be downloaded again.
+- The version of a branch is always the newest `DriverVer` that was extracted. The setup has its own: the file version of 20.4.0.1009.1 is 20.0.0.21, lower than older drivers.
 - Chocolatey scripts are only read as text, never run.
 
 ## Conventions

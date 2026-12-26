@@ -54,7 +54,7 @@ En **Add from GitHub** escribe `owner/repo` o pega la dirección del repositorio
 Sirven para **Cargar controlador** cuando el instalador de Windows no muestra el disco. Intel rechaza las descargas de esta app, así que el archivo lo descargas tú:
 
 1. En **Drivers**, pulsa **Open Intel download page** y descarga `SetupRST.exe`.
-2. Pulsa **Import SetupRST.exe…** y elige uno o varios. La app solo acepta archivos con una firma válida de Intel y lee la versión del propio archivo. Comprueba que todos sean de Intel RST: otro programa de Intel podría instalarse solo.
+2. Pulsa **Import SetupRST.exe…** y elige uno o varios. La app solo acepta instaladores de Intel RST con una firma válida de Intel, y la versión de cada rama es la de los drivers extraídos.
 3. Pulsa **Extract drivers**. La app ejecuta el instalador de Intel solo para extraer los drivers en una carpeta temporal del PC, y Windows pedirá permisos de administrador. No se instala nada.
 4. Marca las ramas que quieras y pulsa **Apply selection**.
 
@@ -154,10 +154,18 @@ Las pruebas de red validan los catálogos de todos los programas iniciales, una 
 cargo test --test network -- --ignored
 ```
 
-La prueba con los archivos reales de Intel lee los `SetupRST.exe` que pongas en `Documents\RST`, y Windows pide permiso de administrador por cada uno:
+La prueba con instaladores reales de Intel usa los `SetupRST.exe` de la carpeta que indiques, y Windows pide permiso de administrador por cada uno:
 
 ```powershell
-cargo test --test rst -- --ignored
+$env:RST_SETUPS = 'C:\ruta\con\instaladores'
+cargo test --test rst extracts_the_real_setups -- --ignored
+```
+
+La de drivers ya extraídos solo lee la carpeta indicada, con una subcarpeta por versión:
+
+```powershell
+$env:RST_DRIVERS = 'C:\ruta\con\drivers'
+cargo test --test rst reads_the_real_drivers -- --ignored
 ```
 
 ## Próximas etapas
