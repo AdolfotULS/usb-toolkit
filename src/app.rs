@@ -360,7 +360,7 @@ fn show_release_files(session: &mut Session, row: &Row, files: &ReleaseFiles, ui
     let mut chosen = None;
     ui.add_enabled_ui(!session.is_busy(), |ui| {
         ui.horizontal(|ui| {
-            if files.names.len() > 1 {
+            if files.names.len() > 1 || files.chosen.is_none() {
                 let label = ui.label("File");
                 ComboBox::from_id_salt(("file", &row.id))
                     .selected_text(files.chosen.as_deref().unwrap_or("Choose a file"))

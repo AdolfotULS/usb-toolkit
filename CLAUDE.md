@@ -32,6 +32,7 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - The path of a local tool is saved only in `selection.json` on the PC, never on the USB.
 - In `github` the SHA256 and the file both come from GitHub. It protects against a damaged download, not against a compromised account. Without a `digest` nothing is installed.
 - GitHub allows 60 queries per hour: one per tool, kept in `github.json`. A recent answer is used again except on “Refresh index”, installing never asks again, and after the limit nothing is asked until the time that GitHub gives.
+- The chosen file is remembered as a name with a mark in place of the version. When no file matches exactly, the user chooses again: a guess could install the file of another platform, and `win10` is never taken for version 1.0.
 - Release tags have no common format, so the status compares the SHA256 and the layout, not the version.
 - Chocolatey scripts are only read as text, never run.
 

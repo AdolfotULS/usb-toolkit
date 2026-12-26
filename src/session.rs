@@ -812,6 +812,10 @@ impl Session {
             Event::CatalogRefreshed => self.is_refreshing = false,
             Event::Release(id, Ok(known)) => {
                 self.release_errors.remove(&id);
+                let tool = self.selection.find_github_mut(&id);
+                if tool.is_some_and(|tool| tool.choose_only(&known.latest)) {
+                    self.save_selection();
+                }
                 self.known_releases.insert(id, known);
             }
             Event::Release(id, Err(error)) => {
@@ -920,6 +924,10 @@ fn refresh_release(
     is_forced: bool,
     events: &Events,
 ) {
+    // The query can fail, and what is already known is still useful.
+    if let Some(known) = releases.known(&repository.id()) {
+        events.send(Event::Release(repository.id(), Ok(known)));
+    }
     let known = releases.refresh(&sources.http, &sources.github_url, repository, is_forced);
     events.send(Event::Release(repository.id(), known));
 }

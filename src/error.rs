@@ -144,7 +144,7 @@ pub enum Error {
         "The latest release of {0} is not known yet. Connect to the internet and click “Refresh index”."
     )]
     UnknownRelease(String),
-    #[error("{0} publishes several files. Choose one in its row.")]
+    #[error("The file to use from {0} is not clear in its latest release. Choose one in its row.")]
     FileNotChosen(String),
     #[error(
         "GitHub does not publish the SHA256 of {0}, so it cannot be checked and will not be installed. Choose another file or wait for a newer release."

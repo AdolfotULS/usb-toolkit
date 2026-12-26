@@ -44,7 +44,7 @@ La ruta del original se guarda solo en el PC. La versión que se muestra es la f
 En **Add from GitHub** escribe `owner/repo` o pega la dirección del repositorio. La app copia su última versión estable en `Tools\Custom`:
 
 - Solo admite repositorios públicos que publiquen Releases.
-- Si la versión trae varios archivos, elige uno en su fila. La app recuerda la elección aunque el nombre incluya la versión; si deja de ser clara, te pide elegir otra vez.
+- Si la versión trae varios archivos, elige uno en su fila. La app recuerda la elección aunque el nombre incluya la versión. Si ningún archivo nuevo coincide con ella, te pide elegir otra vez en lugar de adivinar.
 - Un ZIP se puede copiar tal cual o marcar **Extract** para extraerlo en su propia carpeta. Los `.ini` de esa carpeta se conservan al actualizar.
 - Si GitHub no publica el SHA256 del archivo, no se instala.
 - GitHub admite 60 consultas por hora sin cuenta. Al alcanzar el límite, la app usa el último dato e indica desde qué hora puedes reintentar.

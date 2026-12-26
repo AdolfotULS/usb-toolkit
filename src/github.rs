@@ -133,20 +133,23 @@ impl GithubTool {
         self.pattern = Some(pattern_of(&asset.name, version));
     }
 
-    /// `None` when the user has to choose: several files and no choice that still fits only one.
-    pub fn find<'a>(&self, latest: &'a Latest) -> Option<&'a Asset> {
-        let only = match latest.assets.as_slice() {
-            [only] => Some(only),
-            _ => None,
-        };
-        let Some(pattern) = &self.pattern else { return only };
-        let name = fill(pattern, &latest.version);
-        let mut matches = latest.assets.iter().filter(|a| a.name.eq_ignore_ascii_case(&name));
-        match (matches.next(), matches.next()) {
-            (Some(asset), None) => Some(asset),
-            (Some(_), Some(_)) => None,
-            (None, _) => only.filter(|only| extension(&only.name) == extension(pattern)),
+    /// The first release that has only one file needs no choice, but the next one has to match it.
+    pub fn choose_only(&mut self, latest: &Latest) -> bool {
+        match latest.assets.as_slice() {
+            [only] if self.pattern.is_none() => {
+                self.choose(only, &latest.version);
+                true
+            }
+            _ => false,
         }
+    }
+
+    /// `None` when the user has to choose, because the choice does not fit exactly one file. Any
+    /// other file could be for another kind of PC.
+    pub fn find<'a>(&self, latest: &'a Latest) -> Option<&'a Asset> {
+        let name = fill(self.pattern.as_ref()?, &latest.version);
+        let mut matches = latest.assets.iter().filter(|a| a.name.eq_ignore_ascii_case(&name));
+        matches.next().filter(|_| matches.next().is_none())
     }
 
     /// The folder it is extracted to, when it has to be.
@@ -375,18 +378,27 @@ fn number_of(version: &str) -> Option<&str> {
     version.find(|character: char| character.is_ascii_digit()).map(|start| &version[start..])
 }
 
-/// Skips a match that is only a part of a longer number, like the 4 of `x64` or the 1.2 of `1.2.3`.
+/// Skips a match that is only a part of a longer number, like the 1.2 of `1.2.3`, or that can be
+/// something else: `win10` is not version 1.0. The user is asked when the version is not found.
 fn replace_whole(name: &str, number: &str, mark: &str) -> String {
+    let is_digit = |character: char| character.is_ascii_digit();
+    let is_letter = |character: char| character.is_alphabetic();
+    let digits = number.chars().filter(|character| is_digit(*character)).count();
+    let is_clear = digits >= 4 || number.matches(['.', '_', '-']).count() >= 2;
+    let is_compact = digits == number.len() && mark != SPELLINGS[0].0;
+    if is_compact && digits < 3 {
+        return name.to_owned();
+    }
     let mut replaced = String::new();
     let mut rest = 0;
     for (start, _) in name.match_indices(number) {
         let (before, after) = (&name[..start], &name[start + number.len()..]);
-        let is_digit = |character: char| character.is_ascii_digit();
         let continues = before.ends_with(is_digit)
             || before.strip_suffix('.').is_some_and(|before| before.ends_with(is_digit))
             || after.starts_with(is_digit)
             || after.strip_prefix('.').is_some_and(|after| after.starts_with(is_digit));
-        if !continues {
+        let before_v = before.strip_suffix(['v', 'V']).unwrap_or(before);
+        if !continues && (is_clear || !before_v.ends_with(is_letter)) {
             replaced.push_str(&name[rest..start]);
             replaced.push_str(mark);
             rest = start + number.len();
@@ -467,7 +479,7 @@ mod tests {
         ] {
             let mut tool = tool();
             let before = latest(old, &[chosen, "other.exe"]);
-            assert!(tool.find(&before).is_none(), "several files and no choice");
+            assert!(tool.find(&before).is_none(), "nothing was chosen");
             tool.choose(&before.assets[0], old);
             assert_eq!(tool.find(&before).unwrap().name, chosen);
             let after = latest(new, &["other.exe", expected, "app-x86.exe"]);
@@ -484,11 +496,29 @@ mod tests {
             &["app-win-2.0.zip", "app-linux-2.0.zip"][..],
             &["app-2.0.zip", "APP-2.0.zip"],
             &["app-2.0.exe"],
+            &["renamed.zip"],
+            &["app-2.0-arm64.zip"],
             &[],
         ] {
             assert!(tool.find(&latest("v2.0", names)).is_none(), "{names:?}");
         }
-        assert!(tool.find(&latest("v2.0", &["renamed.zip"])).is_some(), "there is only one");
+    }
+
+    #[test]
+    fn never_confuses_a_platform_with_the_version() {
+        for (old, chosen, new, other) in [
+            ("v1.0", "app-win10.exe", "v1.1", "app-win11.exe"),
+            ("v1.0", "app-windows-10.exe", "v1.1", "app-windows-11.exe"),
+            ("v3.2", "app-win32.exe", "v6.4", "app-win64.exe"),
+            ("v2", "tool-2-py2.exe", "v3", "tool-3-py3.exe"),
+            ("v8.0", "app-dotnet8.0.exe", "v9.0", "app-dotnet9.0.exe"),
+        ] {
+            let mut tool = tool();
+            let before = latest(old, &[chosen]);
+            assert!(tool.choose_only(&before) && !tool.choose_only(&before));
+            assert_eq!(tool.find(&before).unwrap().name, chosen);
+            assert!(tool.find(&latest(new, &[other])).is_none(), "{chosen}");
+        }
     }
 
     #[test]
@@ -496,6 +526,8 @@ mod tests {
         assert_eq!(pattern_of("app-1.2.3-1.2.zip", "v1.2"), "app-1.2.3-{version}.zip");
         assert_eq!(pattern_of("app-11.2.zip", "1.2"), "app-11.2.zip");
         assert_eq!(pattern_of("x64.zip", "v4"), "x64.zip");
+        assert_eq!(pattern_of("app_v2.zip", "v2"), "app_v{version}.zip");
+        assert_eq!(pattern_of("tool-2-py2.exe", "v2"), "tool-{version}-py2.exe");
     }
 
     #[test]
