@@ -388,7 +388,7 @@ impl Inf {
     fn read(bytes: &[u8]) -> Self {
         let text = match bytes {
             [0xff, 0xfe, rest @ ..] => {
-                let units = rest.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+                let units = rest.as_chunks().0.iter().map(|pair| u16::from_le_bytes(*pair));
                 String::from_utf16_lossy(&units.collect::<Vec<_>>())
             }
             _ => String::from_utf8_lossy(bytes).into_owned(),

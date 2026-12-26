@@ -8,7 +8,8 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - `feeds`: programs that winget does not describe (portable versions and AMD), read from Scoop and Chocolatey.
 - `local`: the user's own files and folders, packed into the cache and copied like any other folder.
 - `github`: the latest stable release of a public repository and which of its files the user chose.
-- `drives`: finds USB volumes by bus. Win32 calls live here and in `clock`.
+- `rst`: Intel RST drivers from the setup files that the user downloads. `signature`: who signed a file and its version. `elevated`: runs a program as administrator.
+- `drives`: finds USB volumes by bus. Win32 calls live here and in `clock`, `signature` and `elevated`.
 - `state`: `state.json`, validated paths and durable writes. `files`: copies and uncached hashes. `cache`: installers kept on the PC.
 - `engine`: installs, rolls back and recovers. `session`: background jobs and what the window shows. `app`: only draws.
 
@@ -34,6 +35,11 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - GitHub allows 60 queries per hour: one per tool, kept in `github.json`. A recent answer is used again except on “Refresh index”, installing never asks again, and after the limit nothing is asked until the time that GitHub gives.
 - The chosen file is remembered as a name with a mark in place of the version. When no file matches exactly, the user chooses again: a guess could install the file of another platform, and `win10` is never taken for version 1.0.
 - Release tags have no common format, so the status compares the SHA256 and the layout, not the version.
+- Intel answers 403 to this app, so the user downloads `SetupRST.exe`. No unofficial copies are used.
+- `SetupRST.exe -extractdrivers` is the only program that this app runs, because no way to extract it without running it is known. It needs a valid signature of Intel Corporation and the confirmation of the user. A copy alone in a new folder is checked and stays open without write sharing until it ends, so it cannot be replaced in between. The app itself never needs administrator.
+- A revoked certificate is rejected. When the revocation cannot be checked, for example without internet, the signature is accepted as Windows does.
+- An import only needs the PC. Every storage `.inf` for 64 bits has to have its `.cat` and all its `SourceDisksFiles`; one incomplete driver rejects the whole import. Drivers for other devices are left out.
+- Every RST branch is a program (`usb-toolkit.rst.<major>`) in `Drivers/Intel RST/<major>`, the only path with two levels. Its status is `Imported`, never `UpToDate`, because the app cannot know what Intel published.
 - Chocolatey scripts are only read as text, never run.
 
 ## Conventions

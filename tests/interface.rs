@@ -778,6 +778,19 @@ fn the_window_adds_a_repository() {
     wait_for_label(&mut window, "File");
 }
 
+#[test]
+fn the_window_shows_both_versions_of_an_outdated_program() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    session.apply();
+    finish(&mut session);
+    bench.publish("2.0");
+    refresh(&mut session);
+    let mut window = window(session);
+    window.step();
+    assert!(window.query_all_by_label("1.0 to 2.0").count() > 0);
+}
+
 fn write_rst_driver(folder: &Path, version: &str) {
     let inf = format!(
         "[Version]\nClassGuid={{4D36E97B-E325-11CE-BFC1-08002BE10318}}\nCatalogFile=a.cat\n\

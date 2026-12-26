@@ -1,6 +1,6 @@
 # usb-toolkit
 
-Aplicación de escritorio para Windows que llena y actualiza pendrives de mantenimiento. Eliges un USB, marcas programas y la app los descarga del fabricante, verifica su SHA256 y los copia sin ejecutarlos.
+Aplicación de escritorio para Windows que llena y actualiza pendrives de mantenimiento. Eliges un USB, marcas programas y la app los descarga del fabricante, verifica su SHA256 y los copia sin ejecutarlos. La única excepción es el instalador de Intel RST, que se ejecuta para extraer sus drivers si lo confirmas.
 
 No necesita servidor, cuenta ni permisos de administrador. Consulta por sí misma el índice público de winget para saber cuál es la última versión de cada programa. La interfaz está en inglés.
 
@@ -49,10 +49,34 @@ En **Add from GitHub** escribe `owner/repo` o pega la dirección del repositorio
 - Si GitHub no publica el SHA256 del archivo, no se instala.
 - GitHub admite 60 consultas por hora sin cuenta. Al alcanzar el límite, la app usa el último dato e indica desde qué hora puedes reintentar.
 
+### Drivers Intel RST
+
+Sirven para **Cargar controlador** cuando el instalador de Windows no muestra el disco. Intel rechaza las descargas de esta app, así que el archivo lo descargas tú:
+
+1. En **Drivers**, pulsa **Open Intel download page** y descarga `SetupRST.exe`.
+2. Pulsa **Import SetupRST.exe…** y elige uno o varios. La app solo acepta archivos con una firma válida de Intel y lee la versión del propio archivo.
+3. Pulsa **Extract drivers**. La app ejecuta el instalador de Intel solo para extraer los drivers en una carpeta temporal del PC, y Windows pedirá permisos de administrador. No se instala nada.
+4. Marca las ramas que quieras y pulsa **Apply selection**.
+
+Cada rama (17, 18, 19, 20, 21…) es un programa independiente, con su propia vuelta atrás. Importar la 20.4 reemplaza a la 20.2 y no toca la 19.5. Lo importado queda en la caché del PC, así que sirve para otros pendrives y no necesita un USB conectado.
+
+| Rama | Equipos |
+| --- | --- |
+| 17.x | Chipsets de las series 100, 200 y 300 |
+| 18.x | 11.ª generación y algunos equipos de 10.ª |
+| 19.x | 11.ª a 13.ª generación (19.2, solo hasta la 12.ª) |
+| 20.x | 12.ª a 15.ª generación |
+| 21.x | Core Ultra Serie 3, sin confirmar por Intel |
+
+En el instalador de Windows elige la carpeta de la rama en `Tools\Drivers\Intel RST` y dentro de ella `VMD` si el equipo tiene VMD activo en la BIOS, o `Non-VMD` si no.
+
+La app no puede saber si Intel publicó otra versión. Por eso estos drivers aparecen como **Last imported** y nunca como **Up to date**.
+
 | Estado | Significado |
 | --- | --- |
 | Not installed | No está en el USB |
 | Up to date | Coincide con la última versión del índice |
+| Last imported | Es la última versión de Intel RST que importaste; puede haber otra más nueva |
 | Outdated | Hay una versión más nueva |
 | Unknown | El archivo está intacto, pero no se sabe cuál es la última versión; actualiza el índice o comprueba que el original esté disponible |
 | Modified | El archivo falta, no se puede leer o cambió desde que se copió |
@@ -84,6 +108,7 @@ La versión y el SHA256 vienen de un catálogo público y no del servidor que en
 | Portables de CPU-Z, HWiNFO y Display Driver Uninstaller | Scoop (Extras) |
 | AMD Adrenalin | Chocolatey |
 | Las que agregas desde GitHub | GitHub Releases |
+| Intel RST | Ninguno: se comprueba la firma de Intel en el archivo que descargas |
 
 En las herramientas de GitHub, el archivo y su SHA256 vienen del mismo sitio. La verificación detecta una descarga dañada, pero no un archivo publicado por alguien que tomó control de la cuenta. Agrega solo repositorios en los que confíes.
 
@@ -128,9 +153,14 @@ Las pruebas de red validan los catálogos de todos los programas iniciales, una 
 cargo test --test network -- --ignored
 ```
 
+La prueba con los archivos reales de Intel lee los `SetupRST.exe` que pongas en `Documents\RST`, y Windows pide permiso de administrador por cada uno:
+
+```powershell
+cargo test --test rst -- --ignored
+```
+
 ## Próximas etapas
 
-- **Etapa 2:** importación asistida de Intel RST.
 - **Etapa 3:** autoactualización de la app y actualización opcional de Ventoy.
 
 ## Licencia

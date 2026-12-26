@@ -517,7 +517,7 @@ fn show_name(session: &mut Session, row: &Row, ui: &mut Ui) {
 fn versions(row: &Row) -> String {
     match (&row.installed, &row.latest) {
         (Some(installed), Some(latest)) if installed != latest => {
-            format!("{installed} → {latest}")
+            format!("{installed} to {latest}")
         }
         (Some(version), _) | (None, Some(version)) => version.clone(),
         (None, None) => "—".into(),

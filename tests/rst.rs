@@ -22,7 +22,7 @@ use usb_toolkit::{
     rst::{self, Branch, Tools},
 };
 
-const NEVER: AtomicBool = AtomicBool::new(false);
+static NEVER: AtomicBool = AtomicBool::new(false);
 const VMD: &str = "production/Windows10-x64/15063/Drivers/VMD";
 const AHCI: &str = "production/Windows10-x64/15063/Drivers/AHCI";
 
