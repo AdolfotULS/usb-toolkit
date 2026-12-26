@@ -1,4 +1,4 @@
-use std::io;
+use std::{fmt::Display, io, path::Path};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -86,6 +86,10 @@ pub enum Error {
     )]
     ForeignFile(String),
     #[error(
+        "Tools/{0} is in the way of a file or folder that this version needs, so nothing was changed. Move or rename it and try again."
+    )]
+    Obstructed(String),
+    #[error(
         "Could not replace Tools/{0} because it is in use. Close the program if it is running from the USB drive and try again."
     )]
     FileInUse(String),
@@ -111,6 +115,22 @@ pub enum Error {
     UnreadableSelection(#[source] io::Error),
     #[error("Operation cancelled.")]
     Cancelled,
+}
+
+impl Error {
+    pub(crate) fn replacing(error: io::Error, folder: &Path, file: impl Display) -> Self {
+        let name = folder.file_name().unwrap_or_default().to_string_lossy();
+        Self::replacing_file(error, format!("{name}/{file}"))
+    }
+
+    pub(crate) fn replacing_file(error: io::Error, path: String) -> Self {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        match error.raw_os_error() {
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) => Self::FileInUse(path),
+            _ => Self::UsbIo(error),
+        }
+    }
 }
 
 pub fn size_text(bytes: u64) -> String {

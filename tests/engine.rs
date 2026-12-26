@@ -8,12 +8,13 @@ use std::{
 };
 
 use sha2::Digest;
-use support::{Reply, Server, zip_with};
+use support::{Reply, Server, zip_entries, zip_with};
 use tempfile::TempDir;
 use usb_toolkit::{
     cache::Cache,
     engine::{Engine, Found, Phase, Progress, Request, Status, Target, status},
     error::{Error, Result},
+    feeds::Feeds,
     hash::Sha256,
     http::HttpClient,
     mirrors::Mirror,
@@ -595,4 +596,301 @@ fn a_journal_for_a_file_of_another_program_is_discarded() {
     fs::write(bench.usb_path(".toolkit/pending.json"), pending.to_string()).unwrap();
     bench.assert_complete("1.0", &content(1));
     assert!(bench.found("Evil.App").is_none());
+}
+
+const FOLDER_ID: &str = "CPUID.CPU-Z.Portable.Extracted";
+const FOLDER: &str = "Essentials/CPU-Z portable";
+type Entries<'a> = &'a [(&'a str, &'a [u8])];
+const FIRST: Entries =
+    &[("app.exe", b"app 1"), ("lib/a.dll", b"a"), ("old/b.dll", b"b"), ("app.ini", b"default")];
+const SECOND: Entries =
+    &[("app.exe", b"app 2"), ("lib/a.dll", b"a"), ("new/c.dll", b"c"), ("app.ini", b"default 2")];
+
+fn folder_bench() -> Bench {
+    let mut bench = Bench::new();
+    let feeds =
+        Feeds { scoop: bench.server.url("scoop/"), chocolatey: bench.server.url("chocolatey/") };
+    bench.engine = Bench::engine(&bench.server, bench.pc.path()).with_feeds(feeds);
+    bench
+}
+
+impl Bench {
+    fn publish_folder(&self, version: &str, entries: Entries) -> Sha256 {
+        let package = zip_entries(entries);
+        let hash = sha256(&package);
+        let url = self.server.url(&format!("files/{version}.zip"));
+        let manifest = format!(r#"{{"version":"{version}","url":"{url}","hash":"{hash}"}}"#);
+        self.server.set(&format!("files/{version}.zip"), Reply::File(package));
+        self.server.set("scoop/cpu-z.json", Reply::File(manifest.into()));
+        hash
+    }
+
+    fn install_folder(&self, version: &str, entries: Entries) -> Sha256 {
+        let hash = self.publish_folder(version, entries);
+        self.install(FOLDER_ID, version).unwrap();
+        hash
+    }
+
+    fn inner(&self, file: &str) -> PathBuf {
+        self.usb_path(FOLDER).join(file)
+    }
+
+    fn read_inner(&self, file: &str) -> String {
+        fs::read_to_string(self.inner(file)).unwrap()
+    }
+
+    /// Leaves the USB as if it had been removed while the second version was being moved.
+    fn interrupt_second_version(&self, moved: &[&str], lost: &[&str]) {
+        let first = self.usb_path(".toolkit/state.json");
+        let before = fs::read(&first).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let hash = self.publish_folder("2.0", SECOND);
+        let target = Target::new(other.path().into(), "exFAT".into());
+        let request =
+            Request { id: FOLDER_ID.into(), version: "2.0".into(), group: Group::Essentials };
+        self.engine.install(&target, &request, &mut |_| {}, &self.cancel).unwrap();
+        let state = fs::read(other.path().join("Tools/.toolkit/state.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&state).unwrap();
+        let old: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let mut installed = state["programs"][FOLDER_ID].clone();
+        let mut previous = old["programs"][FOLDER_ID].clone();
+        previous.as_object_mut().unwrap().remove("files");
+        installed["previous"] = previous;
+        let pending = serde_json::json!({ "id": FOLDER_ID, "installed": installed });
+        fs::write(self.usb_path(".toolkit/pending.json"), pending.to_string()).unwrap();
+        let partial = self.usb_path(&format!(".toolkit/{hash}.partial"));
+        for (name, content) in SECOND.iter().filter(|(name, _)| !lost.contains(name)) {
+            let folder = if moved.contains(name) { self.usb_path(FOLDER) } else { partial.clone() };
+            fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
+            fs::write(folder.join(name), content).unwrap();
+        }
+    }
+
+    fn assert_nothing_pending(&self) {
+        let names: Vec<_> = fs::read_dir(self.usb_path(".toolkit"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["state.json"]);
+    }
+}
+
+#[test]
+fn extracts_updates_and_restores_a_folder_without_touching_other_files() {
+    let bench = folder_bench();
+    bench.install_folder("1.0", FIRST);
+    assert_eq!(bench.read_inner("app.exe"), "app 1");
+    assert_eq!(bench.read_inner("old/b.dll"), "b");
+    fs::write(bench.inner("app.ini"), "mine").unwrap();
+    fs::write(bench.inner("notes.txt"), "mine").unwrap();
+    assert!(bench.found(FOLDER_ID).unwrap().intact, "changed settings are not damage");
+
+    bench.install_folder("2.0", SECOND);
+    assert_eq!(bench.read_inner("app.exe"), "app 2");
+    assert_eq!(bench.read_inner("new/c.dll"), "c");
+    assert!(!bench.inner("old").exists(), "files that the new version lacks are deleted");
+    assert_eq!(bench.read_inner("app.ini"), "mine");
+    assert_eq!(bench.read_inner("notes.txt"), "mine");
+    bench.assert_nothing_pending();
+
+    let found = bench.found(FOLDER_ID).unwrap();
+    assert!(found.intact && found.can_roll_back);
+    bench.engine.roll_back(&bench.target, FOLDER_ID, &mut |_| {}, &bench.cancel).unwrap();
+    assert_eq!(bench.read_inner("app.exe"), "app 1");
+    assert_eq!(bench.read_inner("old/b.dll"), "b");
+    assert!(!bench.inner("new").exists());
+    assert_eq!(bench.found(FOLDER_ID).unwrap().installed.release.version, "1.0");
+}
+
+#[test]
+fn repairs_a_folder_with_missing_or_changed_files() {
+    let bench = folder_bench();
+    bench.install_folder("1.0", FIRST);
+    fs::remove_file(bench.inner("lib/a.dll")).unwrap();
+    fs::write(bench.inner("app.exe"), "broken").unwrap();
+    assert!(!bench.found(FOLDER_ID).unwrap().intact);
+    bench.install(FOLDER_ID, "1.0").unwrap();
+    assert!(bench.found(FOLDER_ID).unwrap().intact);
+    assert_eq!(bench.read_inner("app.exe"), "app 1");
+}
+
+#[test]
+fn finishes_a_folder_that_was_being_moved() {
+    for moved in [&[][..], &["app.exe", "new/c.dll"], &["app.exe", "lib/a.dll", "new/c.dll"]] {
+        let bench = folder_bench();
+        bench.install_folder("1.0", FIRST);
+        bench.interrupt_second_version(moved, &[]);
+        let found = bench.found(FOLDER_ID).unwrap();
+        assert_eq!(found.installed.release.version, "2.0", "{moved:?}");
+        assert!(found.intact);
+        assert_eq!(bench.read_inner("app.exe"), "app 2");
+        assert!(!bench.inner("old").exists());
+        bench.assert_nothing_pending();
+    }
+}
+
+#[test]
+fn discards_a_folder_that_cannot_be_finished() {
+    let bench = folder_bench();
+    bench.install_folder("1.0", FIRST);
+    bench.interrupt_second_version(&["new/c.dll"], &["app.exe"]);
+    let found = bench.found(FOLDER_ID).unwrap();
+    assert_eq!(found.installed.release.version, "1.0");
+    assert!(found.intact);
+    assert!(!bench.inner("new").exists(), "what had been moved is taken back");
+    bench.assert_nothing_pending();
+}
+
+#[test]
+fn a_running_program_stops_the_update_before_the_first_move() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bench = folder_bench();
+    bench.install_folder("1.0", FIRST);
+    bench.publish_folder("2.0", SECOND);
+    let running =
+        fs::OpenOptions::new().read(true).share_mode(1).open(bench.inner("lib/a.dll")).unwrap();
+    let error = bench.install(FOLDER_ID, "2.0").unwrap_err();
+    assert!(matches!(error, Error::FileInUse(_)), "{error}");
+    let found = bench.found(FOLDER_ID).unwrap();
+    assert!(found.intact && found.installed.release.version == "1.0");
+    assert!(!bench.inner("new").exists());
+    drop(running);
+    bench.install(FOLDER_ID, "2.0").unwrap();
+    assert_eq!(bench.read_inner("app.exe"), "app 2");
+}
+
+#[test]
+fn never_replaces_a_file_that_was_already_in_the_folder() {
+    let bench = folder_bench();
+    fs::create_dir_all(bench.inner("lib")).unwrap();
+    fs::write(bench.inner("app.exe"), "mine").unwrap();
+    fs::write(bench.inner("lib/a.dll"), "a").unwrap();
+    bench.publish_folder("1.0", FIRST);
+    let error = bench.install(FOLDER_ID, "1.0").unwrap_err();
+    assert!(matches!(error, Error::ForeignFile(_)), "{error}");
+    assert_eq!(bench.read_inner("app.exe"), "mine");
+    assert_eq!(bench.read_inner("lib/a.dll"), "a", "an equal file is not ours to delete");
+    assert!(!bench.inner("old").exists());
+}
+
+#[test]
+fn never_follows_a_link_inside_the_folder() {
+    let (bench, outside) = (folder_bench(), tempfile::tempdir().unwrap());
+    bench.install_folder("1.0", FIRST);
+    bench.publish_folder("2.0", SECOND);
+    fs::write(outside.path().join("b.dll"), "b").unwrap();
+    fs::remove_dir_all(bench.inner("old")).unwrap();
+    let link = |name: &str| {
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([bench.inner(name), outside.path().to_owned()])
+            .output();
+        assert!(output.unwrap().status.success());
+    };
+    link("old");
+    bench.install(FOLDER_ID, "2.0").unwrap();
+    assert!(outside.path().join("b.dll").exists(), "nothing is deleted through the link");
+
+    link("other");
+    bench.publish_folder("3.0", &[("app.exe", b"app 3"), ("other/d.dll", b"d")]);
+    let error = bench.install(FOLDER_ID, "3.0").unwrap_err();
+    assert!(matches!(error, Error::LinkedFolder(_)), "{error}");
+    assert!(!outside.path().join("d.dll").exists());
+}
+
+#[test]
+fn a_cancelled_extraction_leaves_nothing_behind() {
+    let bench = folder_bench();
+    bench.publish_folder("1.0", FIRST);
+    let error = bench
+        .install_reporting(FOLDER_ID, "1.0", &mut |progress| {
+            if progress.phase == Phase::Verifying {
+                bench.cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::Cancelled));
+    assert!(!bench.usb_path(FOLDER).exists());
+    assert_eq!(fs::read_dir(bench.usb_path(".toolkit")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_file_in_the_way_of_a_folder_does_not_block_the_drive() {
+    let bench = folder_bench();
+    bench.install_folder("1.0", FIRST);
+    fs::write(bench.inner("new"), "mine").unwrap();
+    bench.publish_folder("2.0", SECOND);
+    let error = bench.install(FOLDER_ID, "2.0").unwrap_err();
+    assert!(matches!(&error, Error::Obstructed(path) if path.ends_with("portable/new")), "{error}");
+    let found = bench.found(FOLDER_ID).unwrap();
+    assert!(found.intact && found.installed.release.version == "1.0");
+    assert_eq!(bench.read_inner("new"), "mine");
+    bench.assert_nothing_pending();
+
+    bench.interrupt_second_version(&["app.exe"], &[]);
+    assert_eq!(bench.found(FOLDER_ID).unwrap().installed.release.version, "1.0");
+    fs::remove_file(bench.inner("new")).unwrap();
+    bench.install(FOLDER_ID, "2.0").unwrap();
+    assert_eq!(bench.read_inner("new/c.dll"), "c");
+}
+
+#[test]
+fn a_folder_in_the_way_of_a_file_is_reported() {
+    let bench = folder_bench();
+    bench.install_folder("1.0", &[("app.exe", b"app 1"), ("data/x.bin", b"x")]);
+    bench.publish_folder("2.0", &[("app.exe", b"app 2"), ("data", b"file")]);
+    let error = bench.install(FOLDER_ID, "2.0").unwrap_err();
+    assert!(
+        matches!(&error, Error::Obstructed(path) if path.ends_with("portable/data")),
+        "{error}"
+    );
+    assert!(bench.found(FOLDER_ID).unwrap().intact);
+    fs::remove_dir_all(bench.inner("data")).unwrap();
+    bench.install(FOLDER_ID, "2.0").unwrap();
+    assert_eq!(bench.read_inner("data"), "file");
+}
+
+#[test]
+fn settings_are_moved_before_the_files_that_mark_a_folder_as_complete() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bench = folder_bench();
+    bench.install_folder("1.0", FIRST);
+    fs::remove_file(bench.inner("app.ini")).unwrap();
+    bench.interrupt_second_version(&["app.exe"], &[]);
+    let hash = sha256(&zip_entries(SECOND));
+    let blocked = bench.usb_path(&format!(".toolkit/{hash}.partial/lib/a.dll"));
+    let reader = fs::OpenOptions::new().read(true).share_mode(1).open(blocked).unwrap();
+    assert!(bench.engine.inspect(&bench.target, &bench.cancel).is_err());
+    assert_eq!(bench.read_inner("app.ini"), "default 2");
+    assert!(!bench.inner("new/c.dll").exists());
+    drop(reader);
+    assert_eq!(bench.found(FOLDER_ID).unwrap().installed.release.version, "2.0");
+}
+
+#[test]
+fn restoring_without_the_newer_package_does_not_offer_the_same_version_again() {
+    let bench = folder_bench();
+    bench.install_folder("1.0", FIRST);
+    let second = bench.install_folder("2.0", SECOND);
+    let cached = bench.pc.path().join(FOLDER_ID).join(second.to_string());
+    fs::remove_file(cached).unwrap();
+    bench.engine.roll_back(&bench.target, FOLDER_ID, &mut |_| {}, &bench.cancel).unwrap();
+    let found = bench.found(FOLDER_ID).unwrap();
+    assert_eq!(found.installed.release.version, "1.0");
+    assert!(found.installed.previous.is_none() && !found.can_roll_back);
+}
+
+#[test]
+fn only_a_state_with_folders_uses_the_newer_format() {
+    let bench = folder_bench();
+    let format = || {
+        let state = fs::read(bench.usb_path(".toolkit/state.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&state).unwrap()["format"].clone()
+    };
+    bench.publish(ID, "1.0", "app.exe", content(1));
+    bench.install(ID, "1.0").unwrap();
+    assert_eq!(format(), 1);
+    bench.install_folder("1.0", FIRST);
+    assert_eq!(format(), 2);
+    assert!(bench.found(ID).unwrap().intact);
 }

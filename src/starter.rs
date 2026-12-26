@@ -46,11 +46,18 @@ const fn optional(
     StarterProgram { id, name, group, selected: false, notice: Some(notice) }
 }
 
-const PORTABLE_ZIP: &str = "ZIP file: extract it, then run the program without installing it.";
+const PORTABLE_ZIP: &str = "Extract it on the PC, then run it without installing.";
+const PORTABLE_FOLDER: &str = "Runs from the USB drive without installing.";
 
-pub const PROGRAMS: [StarterProgram; 19] = [
+pub const PROGRAMS: [StarterProgram; 23] = [
     program("CPUID.CPU-Z", "CPU-Z", Group::Diagnostics),
-    optional("CPUID.CPU-Z.Portable", "CPU-Z (portable)", Group::Diagnostics, PORTABLE_ZIP),
+    optional("CPUID.CPU-Z.Portable", "CPU-Z (portable, ZIP)", Group::Diagnostics, PORTABLE_ZIP),
+    optional(
+        "CPUID.CPU-Z.Portable.Extracted",
+        "CPU-Z (portable, folder)",
+        Group::Diagnostics,
+        PORTABLE_FOLDER,
+    ),
     program("TechPowerUp.GPU-Z", "GPU-Z", Group::Diagnostics),
     program("CrystalDewWorld.CrystalDiskInfo", "CrystalDiskInfo", Group::Diagnostics),
     optional(
@@ -61,9 +68,15 @@ pub const PROGRAMS: [StarterProgram; 19] = [
     ),
     optional(
         "REALiX.HWiNFO.Portable",
-        "HWiNFO (portable)",
+        "HWiNFO (portable, ZIP)",
         Group::Diagnostics,
-        "ZIP file: extract it, then run it. Commercial use requires a Pro license too.",
+        "Extract it on the PC, then run it. Commercial use requires a Pro license too.",
+    ),
+    optional(
+        "REALiX.HWiNFO.Portable.Extracted",
+        "HWiNFO (portable, folder)",
+        Group::Diagnostics,
+        "Runs from the USB drive. Commercial use requires a Pro license too.",
     ),
     optional(
         "AMD.AdrenalinEdition",
@@ -86,11 +99,23 @@ pub const PROGRAMS: [StarterProgram; 19] = [
     program("SumatraPDF.SumatraPDF", "SumatraPDF", Group::Essentials),
     optional(
         "SumatraPDF.SumatraPDF.Portable",
-        "SumatraPDF (portable)",
+        "SumatraPDF (portable, ZIP)",
         Group::Essentials,
         PORTABLE_ZIP,
     ),
+    optional(
+        "SumatraPDF.SumatraPDF.Portable.Extracted",
+        "SumatraPDF (portable, folder)",
+        Group::Essentials,
+        PORTABLE_FOLDER,
+    ),
     program("VideoLAN.VLC", "VLC", Group::Essentials),
-    optional("VideoLAN.VLC.Portable", "VLC (portable)", Group::Essentials, PORTABLE_ZIP),
+    optional("VideoLAN.VLC.Portable", "VLC (portable, ZIP)", Group::Essentials, PORTABLE_ZIP),
+    optional(
+        "VideoLAN.VLC.Portable.Extracted",
+        "VLC (portable, folder)",
+        Group::Essentials,
+        PORTABLE_FOLDER,
+    ),
     program("Microsoft.VCRedist.2015+.x64", "Visual C++ 2015+ (x64)", Group::Essentials),
 ];

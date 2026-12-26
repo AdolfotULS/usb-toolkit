@@ -20,7 +20,8 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - “Apply selection” does not update outdated programs, so it does not undo a rollback.
 - The HTTP client identifies itself as `usb-toolkit`. Do not imitate other clients to avoid a vendor's block.
 - `mirrors` lists other sources for files a vendor does not deliver. The vendor is tried first and the SHA256 always comes from the package catalog (winget, Scoop or Chocolatey), never from the mirror.
-- A portable version is a separate program with its own ID, so it has its own state, cache and rollback, and can be next to the installer. ZIP files are copied, never extracted.
+- A portable version is a separate program with its own ID, so it has its own state, cache and rollback, and can be next to the installer. The ZIP and the extracted folder are separate programs too.
+- `folders`: an extracted program is moved, checked and deleted file by file, using the list in `state.json`, so other files in its folder stay. `pending.json` keeps the list too, and an interrupted move is completed or taken back. `.ini` files are created once and then belong to the user.
 - Chocolatey scripts are only read as text, never run.
 
 ## Conventions

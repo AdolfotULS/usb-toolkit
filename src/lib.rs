@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 pub mod feeds;
 pub mod files;
+pub mod folders;
 pub mod hash;
 pub mod http;
 pub mod index;

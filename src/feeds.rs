@@ -22,19 +22,51 @@ pub enum Origin {
     WingetPortable(&'static str),
     Scoop(&'static str),
     Chocolatey(&'static str),
+    /// The ZIP file of another program, extracted to a folder with this name.
+    Extracted {
+        archive: &'static str,
+        folder: &'static str,
+    },
 }
 
-pub const ORIGINS: [(&str, Origin); 6] = [
+pub const ORIGINS: [(&str, Origin); 10] = [
     ("CPUID.CPU-Z.Portable", Origin::Scoop("cpu-z")),
     ("REALiX.HWiNFO.Portable", Origin::Scoop("hwinfo")),
     ("Wagnardsoft.DisplayDriverUninstaller.Portable", Origin::Scoop("ddu")),
     ("SumatraPDF.SumatraPDF.Portable", Origin::WingetPortable("SumatraPDF.SumatraPDF")),
     ("VideoLAN.VLC.Portable", Origin::WingetPortable("VideoLAN.VLC")),
+    (
+        "CPUID.CPU-Z.Portable.Extracted",
+        Origin::Extracted { archive: "CPUID.CPU-Z.Portable", folder: "CPU-Z portable" },
+    ),
+    (
+        "REALiX.HWiNFO.Portable.Extracted",
+        Origin::Extracted { archive: "REALiX.HWiNFO.Portable", folder: "HWiNFO portable" },
+    ),
+    (
+        "SumatraPDF.SumatraPDF.Portable.Extracted",
+        Origin::Extracted {
+            archive: "SumatraPDF.SumatraPDF.Portable",
+            folder: "SumatraPDF portable",
+        },
+    ),
+    (
+        "VideoLAN.VLC.Portable.Extracted",
+        Origin::Extracted { archive: "VideoLAN.VLC.Portable", folder: "VLC portable" },
+    ),
     ("AMD.AdrenalinEdition", Origin::Chocolatey("amd-software-adrenalin-edition")),
 ];
 
 pub fn origin(id: &str) -> Option<Origin> {
     ORIGINS.iter().find(|(known, _)| *known == id).map(|(_, origin)| *origin)
+}
+
+/// The ID that describes the download and, when it has to be extracted, the name of the folder.
+pub fn archive_of(id: &str) -> (&str, Option<&'static str>) {
+    match origin(id) {
+        Some(Origin::Extracted { archive, folder }) => (archive, Some(folder)),
+        _ => (id, None),
+    }
 }
 
 pub struct Published {
@@ -59,10 +91,10 @@ impl Default for Feeds {
 }
 
 impl Feeds {
-    /// `None` when the program is described by winget.
+    /// `None` when the program is described by winget or by the origin of its ZIP file.
     pub fn fetch(&self, http: &HttpClient, id: &str) -> Option<Result<Published>> {
         match origin(id)? {
-            Origin::WingetPortable(_) => None,
+            Origin::WingetPortable(_) | Origin::Extracted { .. } => None,
             Origin::Scoop(name) => Some(self.fetch_scoop(http, id, name)),
             Origin::Chocolatey(name) => Some(self.fetch_chocolatey(http, id, name)),
         }

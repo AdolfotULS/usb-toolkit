@@ -1,6 +1,6 @@
 # usb-toolkit
 
-Aplicación de escritorio para Windows que llena y actualiza pendrives de mantenimiento. Eliges un USB, marcas programas y la app los descarga del fabricante, verifica su SHA256 y los copia sin ejecutarlos ni extraerlos.
+Aplicación de escritorio para Windows que llena y actualiza pendrives de mantenimiento. Eliges un USB, marcas programas y la app los descarga del fabricante, verifica su SHA256 y los copia sin ejecutarlos.
 
 No necesita servidor, cuenta ni permisos de administrador. Consulta por sí misma el índice público de winget para saber cuál es la última versión de cada programa. La interfaz está en inglés.
 
@@ -13,15 +13,18 @@ No necesita servidor, cuenta ni permisos de administrador. Consulta por sí mism
 
 ### Versiones portables
 
-Los programas con versión portable tienen una segunda casilla, por ejemplo **CPU-Z (portable)**. Puedes llevar el instalador, la portable o ambos. Empiezan desmarcadas.
+Los programas con versión portable tienen casillas propias, que empiezan desmarcadas. Puedes combinarlas entre sí y con el instalador:
+
+- **(portable, ZIP)**: el archivo comprimido tal como lo publica el fabricante. Hay que extraerlo en el PC.
+- **(portable, folder)**: ya extraído en su carpeta, por ejemplo `Tools\Diagnostics\CPU-Z portable`. Se ejecuta directamente desde el USB.
 
 | Programa | Portable |
 | --- | --- |
-| CPU-Z, HWiNFO, SumatraPDF, VLC | ZIP: extráelo y ejecuta el programa sin instalarlo |
+| CPU-Z, HWiNFO, SumatraPDF, VLC | ZIP o carpeta |
 | Display Driver Uninstaller | EXE que se extrae a una carpeta |
 | GPU-Z, NVCleanstall | El archivo normal ya se puede ejecutar sin instalar |
 
-La app copia el ZIP tal como lo publica el fabricante; no lo extrae.
+Al actualizar una carpeta, la app solo cambia los archivos que copió ella. Los que añadas tú y la configuración del programa (`.ini`) se conservan. Restaurar la versión anterior de una carpeta necesita su ZIP en la caché del PC: si la copiaste desde otro PC, no se podrá restaurar. VLC tiene casi 600 archivos, así que su carpeta tarda más en copiarse que el ZIP.
 
 | Estado | Significado |
 | --- | --- |

@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::{self, File},
     io,
@@ -15,6 +16,7 @@ use crate::{
     error::{Error, Result},
     feeds::{self, Feeds, Origin, Published},
     files,
+    folders::{self, Package},
     hash::Sha256,
     http::HttpClient,
     manifest::{Wanted, fetch_installer},
@@ -22,8 +24,8 @@ use crate::{
     names::is_safe_file_name,
     starter::Group,
     state::{
-        Installed, Release, State, Store, ToolPath, read_json, rename_durably, validate_entry,
-        write_json,
+        FolderLeftovers, InnerPath, Installed, Release, State, Store, ToolPath, read_json,
+        rename_durably, validate_entry, write_json,
     },
     version,
 };
@@ -186,6 +188,7 @@ impl Engine {
 
     /// Other catalogs only describe their latest version, which can be newer than the requested one.
     fn fetch(&self, id: &str, version: &str) -> Result<Published> {
+        let (id, _) = feeds::archive_of(id);
         if let Some(published) = self.feeds.fetch(&self.http, id) {
             return published;
         }
@@ -233,12 +236,17 @@ impl Engine {
         report(Progress { phase: Phase::ReadingManifest, done: 0, total: None });
         let published = self.fetch(id, &request.version)?;
         files::check_cancelled(cancel)?;
+        let (_, folder) = feeds::archive_of(id);
+        let file_name = folder.unwrap_or(&published.installer.file_name);
         let release = Release {
             version: published.version.clone(),
-            path: destination(&state, id, request.group, &published.installer.file_name)?,
+            path: destination(&state, id, request.group, file_name)?,
             sha256: published.installer.sha256,
+            files: BTreeMap::new(),
         };
-        check_ownership(&store, &state, id, &release, cancel)?;
+        if folder.is_none() {
+            check_ownership(&store, &state, id, &release, cancel)?;
+        }
         let source = match self.cache.find(id, release.sha256, cancel)? {
             Some(source) => source,
             None => self.download(target, id, &published, report, cancel)?,
@@ -299,7 +307,6 @@ impl Engine {
         let mut release = installed.previous.clone().ok_or_else(missing)?;
         let source = self.cache.find(id, release.sha256, cancel)?.ok_or_else(missing)?;
         release.path = destination(&state, id, release.path.group, &release.path.file_name)?;
-        check_ownership(&store, &state, id, &release, cancel)?;
         target.explain(self.place(target, id, release, &source, report, cancel))
     }
 
@@ -307,7 +314,7 @@ impl Engine {
         &self,
         target: &Target,
         id: &str,
-        release: Release,
+        mut release: Release,
         source: &Path,
         report: Report,
         cancel: &AtomicBool,
@@ -316,40 +323,55 @@ impl Engine {
         target.check_connected()?;
         let store = target.store();
         let state = load_recovered(&store, cancel)?;
-        check_ownership(&store, &state, id, &release, cancel)?;
+        // The files of a folder are not known until they are extracted.
+        let mut package = match feeds::archive_of(id) {
+            (_, Some(_)) => Some(Package::open(source, id)?),
+            _ => {
+                check_ownership(&store, &state, id, &release, cancel)?;
+                None
+            }
+        };
         store.create_folders(release.path.group)?;
         let mut source = File::open(source).map_err(Error::LocalIo)?;
-        let size = source.metadata().map_err(Error::LocalIo)?.len();
-        target.check_capacity(size)?;
+        let size = match &package {
+            Some(package) => package.size(),
+            None => source.metadata().map_err(Error::LocalIo)?.len(),
+        };
+        target.check_capacity(package.as_ref().map_or(size, Package::needed_space))?;
         let previous = match state.programs.get(id) {
             Some(current) if current.release.sha256 == release.sha256 => current.previous.clone(),
             Some(current) => self.keep_previous(&store, id, current, report, cancel)?,
             None => None,
         };
+        let previous = previous.filter(|previous| previous.sha256 != release.sha256);
 
         let partial = partial_path(&store, release.sha256);
         let total = Some(size);
-        let mut output = File::create_new(&partial).map_err(Error::UsbIo)?;
-        let copied = files::copy(
-            &mut source,
-            &mut output,
-            cancel,
-            &mut |done| report(Progress { phase: Phase::Copying, done, total }),
-            Error::LocalIo,
-            Error::UsbIo,
-        );
-        drop(output);
-        let copied = copied
-            .and_then(|()| {
-                let mut verified = |done| report(Progress { phase: Phase::Verifying, done, total });
-                files::hash_from_disk(&partial, cancel, &mut verified, Error::UsbIo)
-            })
-            .and_then(|hash| if hash == release.sha256 { Ok(()) } else { Err(Error::DamagedCopy) });
-        if let Err(error) = copied {
-            // The next operation retries this cleanup if the drive is no longer there.
-            let _ = fs::remove_file(&partial);
-            return Err(error);
-        }
+        let report = RefCell::new(report);
+        let mut copying =
+            |done| report.borrow_mut()(Progress { phase: Phase::Copying, done, total });
+        let mut verifying =
+            |done| report.borrow_mut()(Progress { phase: Phase::Verifying, done, total });
+        let copied = match &mut package {
+            Some(package) => package.extract(&partial, &mut copying, &mut verifying, cancel),
+            None => copy_file(
+                &mut source,
+                &partial,
+                release.sha256,
+                &mut copying,
+                &mut verifying,
+                cancel,
+            )
+            .map(|()| BTreeMap::new()),
+        };
+        release.files = match copied {
+            Ok(files) => files,
+            Err(error) => {
+                // The next operation retries this cleanup if the drive is no longer there.
+                remove_partial(&partial);
+                return Err(error);
+            }
+        };
 
         target.check_connected()?;
         check_ownership(&store, &state, id, &release, cancel)?;
@@ -363,7 +385,7 @@ impl Engine {
                 .collect();
         if let Err(error) = replace(&store, &pending) {
             if is_replaced_version_safe(&store, &state, id) {
-                discard(&store, &pending);
+                discard(&store, &state, &pending);
             }
             return Err(error);
         }
@@ -385,6 +407,9 @@ impl Engine {
     ) -> Result<Option<Release>> {
         let release = &current.release;
         if self.cache.find(id, release.sha256, cancel)?.is_none() {
+            if release.is_folder() {
+                return Ok(current.previous.clone());
+            }
             let path = store.resolve(&release.path);
             if !is_intact(store, release, cancel)? {
                 return Ok(current.previous.clone());
@@ -399,8 +424,23 @@ impl Engine {
                 cancel,
             )?;
         }
-        Ok(Some(release.clone()))
+        Ok(Some(Release { files: BTreeMap::new(), ..release.clone() }))
     }
+}
+
+fn copy_file(
+    source: &mut File,
+    partial: &Path,
+    expected: Sha256,
+    copying: files::Progress,
+    verifying: files::Progress,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut output = File::create_new(partial).map_err(Error::UsbIo)?;
+    files::copy(source, &mut output, cancel, copying, Error::LocalIo, Error::UsbIo)?;
+    drop(output);
+    let hash = files::hash_from_disk(partial, cancel, verifying, Error::UsbIo)?;
+    if hash == expected { Ok(()) } else { Err(Error::DamagedCopy) }
 }
 
 fn load_recovered(store: &Store, cancel: &AtomicBool) -> Result<State> {
@@ -423,21 +463,28 @@ fn finish_interrupted(store: &Store, cancel: &AtomicBool) -> Result<State> {
     };
     let release = &pending.installed.release;
     let is_allowed = match check_ownership(store, &state, &pending.id, release, cancel) {
-        Err(Error::ForeignFile(_)) => false,
+        Err(Error::ForeignFile(_) | Error::Obstructed(_)) => false,
         result => result.map(|()| true)?,
     };
     if is_allowed && is_intact(store, release, cancel)? {
         return commit(store, state, pending);
     }
     let partial = partial_path(store, release.sha256);
-    if !is_allowed || files::usable_hash(&partial, cancel)? != Some(release.sha256) {
-        discard(store, &pending);
+    let is_complete = || {
+        if release.is_folder() {
+            folders::can_finish(&partial, &store.resolve(&release.path), &release.files, cancel)
+        } else {
+            Ok(files::usable_hash(&partial, cancel)? == Some(release.sha256))
+        }
+    };
+    if !is_allowed || !is_complete()? {
+        discard(store, &state, &pending);
         return Ok(state);
     }
     match replace(store, &pending) {
         Ok(()) => commit(store, state, pending),
         Err(_) if is_replaced_version_safe(store, &state, &pending.id) => {
-            discard(store, &pending);
+            discard(store, &state, &pending);
             Ok(state)
         }
         Err(error) => Err(error),
@@ -453,22 +500,28 @@ fn is_replaced_version_safe(store: &Store, state: &State, id: &str) -> bool {
 }
 
 fn replace(store: &Store, pending: &Pending) -> Result<()> {
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
     let release = &pending.installed.release;
-    rename_durably(&partial_path(store, release.sha256), &store.resolve(&release.path)).map_err(
-        |error| match error.raw_os_error() {
-            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) => {
-                Error::FileInUse(release.path.to_string())
-            }
-            _ => Error::UsbIo(error),
-        },
-    )
+    let (partial, path) = (partial_path(store, release.sha256), store.resolve(&release.path));
+    if release.is_folder() {
+        return folders::move_into(&partial, &path, &release.files);
+    }
+    rename_durably(&partial, &path)
+        .map_err(|error| Error::replacing_file(error, release.path.to_string()))
 }
 
 fn commit(store: &Store, mut state: State, pending: Pending) -> Result<State> {
     let replaced = state.programs.insert(pending.id, pending.installed);
-    state.leftovers.extend(replaced.map(|replaced| replaced.release.path));
+    match replaced.map(|replaced| replaced.release) {
+        Some(release) if release.is_folder() => {
+            let current = state.files_in(&release.path);
+            let is_leftover =
+                |path: &InnerPath| !path.is_settings() && !current.contains(&path.key());
+            let files = release.files.into_keys().filter(is_leftover).collect();
+            state.folder_leftovers.push(FolderLeftovers { folder: release.path, files });
+        }
+        Some(release) => state.leftovers.push(release.path),
+        None => {}
+    }
     let mut leftovers = std::mem::take(&mut state.leftovers);
     leftovers.retain(|leftover| state.owner_of(leftover).is_none());
     state.leftovers = leftovers;
@@ -480,16 +533,40 @@ fn commit(store: &Store, mut state: State, pending: Pending) -> Result<State> {
         Ok(()) => false,
         Err(error) => error.kind() != io::ErrorKind::NotFound,
     });
-    if state.leftovers.len() != count {
+    let folder_leftovers = std::mem::take(&mut state.folder_leftovers);
+    let folder_count = folder_leftovers.len();
+    for FolderLeftovers { folder, mut files } in folder_leftovers {
+        // A later version can bring back a file that could not be deleted before.
+        let current = state.files_in(&folder);
+        files.retain(|path| !current.contains(&path.key()));
+        let files = folders::delete(&store.resolve(&folder), files);
+        if !files.is_empty() {
+            state.folder_leftovers.push(FolderLeftovers { folder, files });
+        }
+    }
+    if state.leftovers.len() != count || state.folder_leftovers.len() != folder_count {
         store.save(&state)?;
     }
+    // The settings that were already there stay, and so does their new copy in the partial folder.
+    remove_partials(store);
     Ok(state)
 }
 
-fn discard(store: &Store, pending: &Pending) {
+fn discard(store: &Store, state: &State, pending: &Pending) {
+    let release = &pending.installed.release;
+    let partial = partial_path(store, release.sha256);
+    if release.is_folder() {
+        let ours = state.files_in(&release.path);
+        folders::undo_move(&partial, &store.resolve(&release.path), &release.files, &ours);
+    }
     // Both files are harmless and are checked again by the next operation.
     let _ = fs::remove_file(pending_path(store));
-    let _ = fs::remove_file(partial_path(store, pending.installed.release.sha256));
+    remove_partial(&partial);
+}
+
+fn remove_partial(path: &Path) {
+    let is_folder = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir());
+    let _ = if is_folder { fs::remove_dir_all(path) } else { fs::remove_file(path) };
 }
 
 fn remove_partials(store: &Store) {
@@ -501,7 +578,7 @@ fn remove_partials(store: &Store) {
                 .and_then(|stem| stem.to_str())
                 .is_some_and(|stem| stem.parse::<Sha256>().is_ok());
         if is_partial {
-            let _ = fs::remove_file(path);
+            remove_partial(&path);
         }
     }
 }
@@ -532,6 +609,18 @@ fn check_ownership(
     if !owner_allows(state, id, path) {
         return foreign();
     }
+    if release.is_folder() {
+        let folder = store.resolve(path);
+        if let Some(inner) = folders::obstruction(&folder, &release.files)? {
+            let obstructed = format!("{path}/{inner}");
+            return Err(Error::Obstructed(obstructed.trim_end_matches('/').to_owned()));
+        }
+        let ours = state.files_in(path);
+        return match folders::foreign_file(&folder, &release.files, &ours, cancel)? {
+            Some(file) => Err(Error::ForeignFile(format!("{path}/{file}"))),
+            None => Ok(()),
+        };
+    }
     let is_ours = state.owner_of(path).is_some()
         || state.leftovers.iter().any(|leftover| leftover.is_same_file(path));
     let is_free = || match fs::symlink_metadata(store.resolve(path)) {
@@ -551,6 +640,9 @@ fn check_ownership(
 }
 
 fn is_intact(store: &Store, release: &Release, cancel: &AtomicBool) -> Result<bool> {
+    if release.is_folder() {
+        return folders::is_intact(&store.resolve(&release.path), &release.files, cancel);
+    }
     let hash = files::usable_hash(&store.resolve(&release.path), cancel)?;
     Ok(hash == Some(release.sha256))
 }
