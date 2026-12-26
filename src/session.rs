@@ -231,6 +231,7 @@ impl Session {
             // Saving now would replace a file that may still be fine.
             Err(error) => (Selection::default(), None, Some(error.to_string())),
         };
+        selection.branches().for_each(|(_, branch)| engine.protect(branch));
         let releases = Arc::new(ReleaseStore::new(data_folder.join("github.json")));
         let known_releases = selection
             .github()
@@ -427,6 +428,7 @@ impl Session {
                 let result = catch_unwind(AssertUnwindSafe(import)).unwrap_or(Err(Error::Internal));
                 if let Ok(branch) = &result {
                     imported.insert(branch.major, branch.version.clone());
+                    engine.protect(branch);
                 }
                 events.send(Event::Imported(result));
             }

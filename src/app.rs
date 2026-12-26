@@ -364,7 +364,9 @@ fn show_import_step(session: &mut Session, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(match step {
-                _ if is_cancelling => "Cancelling…".into(),
+                _ if is_cancelling => {
+                    "Cancelling… If the Intel setup already started, it keeps running until it ends.".into()
+                }
                 ImportStep::Checking => "Checking the signature…".into(),
                 ImportStep::Extracting(version) => {
                     format!("Extracting the drivers of {version}. Accept the Windows prompt…")
@@ -379,11 +381,14 @@ fn show_import_step(session: &mut Session, ui: &mut Ui) {
     if import.setups.is_empty() {
         return;
     }
-    let versions: Vec<_> = import.setups.iter().map(|setup| setup.version.as_str()).collect();
-    ui.label(format!(
-        "Signed by Intel: {}. To extract the drivers, the Intel setup has to run once for each file and Windows will ask for administrator permission. Nothing is installed on this PC.",
-        versions.join(", ")
-    ));
+    ui.label("These files are signed by Intel:");
+    for setup in &import.setups {
+        let name = setup.path.file_name().unwrap_or_default().to_string_lossy();
+        ui.label(format!("{name}, version {}", setup.version));
+    }
+    ui.label(
+        "To extract the drivers, each one has to run and Windows will ask for administrator permission. The app asks the setup only to extract, not to install. Continue only if all of them are Intel RST setups, because another Intel program could install itself.",
+    );
     ui.horizontal(|ui| {
         if ui.button("Extract drivers").clicked() {
             session.import_setups();
@@ -514,9 +519,14 @@ fn show_name(session: &mut Session, row: &Row, ui: &mut Ui) {
     }
 }
 
+/// The drive was filled on another PC that imported a newer version of Intel RST.
+fn has_newer_branch(row: &Row) -> bool {
+    row.is_listed && row.status == Some(Status::Unknown) && rst::branch_of(&row.id).is_some()
+}
+
 fn versions(row: &Row) -> String {
     match (&row.installed, &row.latest) {
-        (Some(installed), Some(latest)) if installed != latest => {
+        (Some(installed), Some(latest)) if installed != latest && !has_newer_branch(row) => {
             format!("{installed} to {latest}")
         }
         (Some(version), _) | (None, Some(version)) => version.clone(),
@@ -539,6 +549,11 @@ fn show_status(row: &Row, ui: &mut Ui) {
             );
         }
         (_, Some(Status::Outdated)) => _ = ui.colored_label(warning, "Outdated"),
+        (_, Some(Status::Unknown)) if has_newer_branch(row) => {
+            ui.label("Newer").on_hover_text(
+                "The USB drive has a newer version than the one that you imported on this PC, so it is kept.",
+            );
+        }
         (_, Some(Status::Unknown)) => {
             ui.label("Unknown").on_hover_text(
                 "The copy is intact, but the latest version is not known. Refresh the index or check that the original is available.",

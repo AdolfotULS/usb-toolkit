@@ -9,6 +9,9 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        },
         System::Threading::{GetExitCodeProcess, WaitForSingleObject},
         UI::Shell::{
             SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -31,6 +34,25 @@ impl Drop for Process {
     }
 }
 
+/// Windows can use shell extensions to open a program, and they need COM.
+struct Com;
+
+impl Com {
+    fn start() -> Option<Self> {
+        // SAFETY: when it succeeds, `drop` balances it on the same thread.
+        let result =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        result.is_ok().then_some(Self)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: only exists after a successful start.
+        unsafe { CoUninitialize() };
+    }
+}
+
 /// Returns the exit code. Windows asks the user first. A program with more rights than this app
 /// cannot be stopped from here, so cancelling only stops waiting for it.
 pub fn run(program: &Path, arguments: &str, cancel: &AtomicBool) -> Result<u32> {
@@ -48,6 +70,7 @@ pub fn run(program: &Path, arguments: &str, cancel: &AtomicBool) -> Result<u32> 
         nShow: SW_SHOWNORMAL,
         ..Default::default()
     };
+    let _com = Com::start();
     // SAFETY: every text outlives the call.
     if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
         let is_refused = error.code() == ERROR_CANCELLED.to_hresult();
@@ -65,7 +88,9 @@ pub fn run(program: &Path, arguments: &str, cancel: &AtomicBool) -> Result<u32> 
             WAIT_TIMEOUT if cancel.load(Ordering::Relaxed) => return Err(Error::Cancelled),
             WAIT_TIMEOUT if start.elapsed() < LIMIT => {}
             WAIT_TIMEOUT => {
-                return Err(Error::SetupFailed("it did not finish in 10 minutes".into()));
+                return Err(Error::SetupFailed(
+                    "it did not finish in 10 minutes and may still be running".into(),
+                ));
             }
             _ => return Err(failed(windows::core::Error::from_thread())),
         }

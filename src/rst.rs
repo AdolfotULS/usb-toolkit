@@ -5,11 +5,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
+    env, fmt,
     fs::{self, File, OpenOptions},
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,8 @@ use crate::{
 
 pub const DOWNLOAD_PAGE: &str = "https://www.intel.com/content/www/us/en/support/products/55005/technologies/intel-rapid-storage-technology-intel-rst.html";
 const SIGNER: &str = "Intel Corporation";
+const TEMPORARY_PREFIX: &str = "usb-toolkit-rst-";
+const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_INF_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_DEPTH: usize = 20;
 /// Setup classes of the storage controllers, the only drivers that “Load driver” needs.
@@ -134,11 +137,10 @@ impl Tools {
         imported: &BTreeMap<u32, String>,
         cancel: &AtomicBool,
     ) -> Result<Branch> {
+        remove_old_folders();
         // Alone in a new folder, it cannot load a library that someone left next to the original.
-        let folder = tempfile::Builder::new()
-            .prefix("usb-toolkit-rst-")
-            .tempdir()
-            .map_err(Error::LocalIo)?;
+        let folder =
+            tempfile::Builder::new().prefix(TEMPORARY_PREFIX).tempdir().map_err(Error::LocalIo)?;
         let setup = folder.path().join("SetupRST.exe");
         // Keeps the mark of the web, so Windows can still warn about the file.
         fs::copy(source, &setup).map_err(|error| unavailable(source, error))?;
@@ -151,12 +153,11 @@ impl Tools {
         drop(file);
         files::check_cancelled(cancel)?;
 
-        let drivers = Drivers::read(&extracted).map_err(|error| match error {
-            Error::InvalidDrivers(detail) if code != 0 => {
-                Error::InvalidDrivers(format!("{detail}; the setup ended with code {code}"))
-            }
-            error => error,
-        })?;
+        // What it wrote before failing can look complete.
+        if code != 0 {
+            return Err(Error::InvalidDrivers(format!("the setup ended with code {code}")));
+        }
+        let drivers = Drivers::read(&extracted)?;
         let version = drivers.version_for(version);
         let major = major_of(&version)?;
         if let Some(newer) = imported.get(&major)
@@ -171,6 +172,19 @@ impl Tools {
         let packed =
             cache.pack(&id_of(major), &drivers.items, &mut |_| {}, errors, || Ok(()), cancel)?;
         Ok(Branch { major, version, sha256: packed.sha256, selected: true })
+    }
+}
+
+/// A setup that was still running when its import ended leaves its folder behind.
+fn remove_old_folders() {
+    for entry in fs::read_dir(env::temp_dir()).into_iter().flatten().flatten() {
+        let is_ours = entry.file_name().to_str().is_some_and(|n| n.starts_with(TEMPORARY_PREFIX));
+        let metadata = entry.metadata().ok().filter(|metadata| is_ours && metadata.is_dir());
+        let age = metadata.and_then(|metadata| metadata.modified().ok()?.elapsed().ok());
+        if age.is_some_and(|age| age > ABANDONED_AFTER) {
+            // It only wastes space, and the next import tries again.
+            let _ = fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -216,6 +230,32 @@ struct Package {
     folder: PathBuf,
     kind: Kind,
     version: String,
+    /// The files that each description needs, relative to the folder.
+    needed: Vec<(String, BTreeSet<String>)>,
+}
+
+impl Package {
+    fn check(&self, prefix: &str, items: &[Item]) -> Result<()> {
+        let sizes: BTreeMap<_, _> = items
+            .iter()
+            .filter_map(|item| {
+                let path = item.path.to_string().strip_prefix(prefix)?.to_lowercase();
+                Some((path.trim_start_matches('/').to_owned(), item.size))
+            })
+            .collect();
+        for (inf, files) in &self.needed {
+            for file in files {
+                let problem = match sizes.get(file) {
+                    None => "missing",
+                    Some(0) => "empty",
+                    Some(_) => continue,
+                };
+                let detail = format!("{inf} needs {file}, which is {problem}");
+                return Err(Error::InvalidDrivers(detail));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drivers {
@@ -229,6 +269,7 @@ impl Drivers {
         let Some(version) = newest.cloned() else {
             return Err(Error::InvalidDrivers("there is no storage driver for 64 bits".into()));
         };
+        let folders: BTreeSet<_> = packages.iter().map(|package| &*package.folder).collect();
         let mut items = Vec::new();
         for kind in [Kind::Vmd, Kind::NonVmd] {
             let packages: Vec<_> = packages.iter().filter(|package| package.kind == kind).collect();
@@ -237,7 +278,9 @@ impl Drivers {
                 let parts = [kind.to_string()].into_iter();
                 let parts = parts.chain(package.parts[common..].iter().cloned());
                 let prefix = parts.collect::<Vec<_>>().join("/");
-                add_files(&package.folder, &prefix, 0, &mut items)?;
+                let start = items.len();
+                add_files(&package.folder, &prefix, 0, &folders, &mut items)?;
+                package.check(&prefix, &items[start..])?;
             }
         }
         items.sort_by(|left, right| left.path.cmp(&right.path));
@@ -271,6 +314,7 @@ fn find_packages(
 ) -> Result<()> {
     let Listing { files, folders } = Listing::read(folder)?;
     let mut found: Option<(Kind, String)> = None;
+    let mut needed = Vec::new();
     let infs = files.iter().filter(|name| name.to_lowercase().ends_with(".inf"));
     for name in infs {
         let path = folder.join(name);
@@ -282,8 +326,9 @@ fn find_packages(
         if !inf.is_storage_driver() {
             continue;
         }
-        let version = inf.check(name, &names_inside(folder, 0)?)?;
-        let kind = kind_of(parts, name, &inf);
+        let version = inf.version(name)?;
+        needed.push((name.clone(), inf.needed_files(name)?));
+        let kind = kind_of(parts, name);
         found = Some(match found {
             Some((known, _)) if known != kind => {
                 let detail = "a folder mixes VMD and non-VMD drivers";
@@ -294,8 +339,8 @@ fn find_packages(
         });
     }
     if let Some((kind, version)) = found {
-        packages.push(Package { parts: parts.clone(), folder: folder.to_owned(), kind, version });
-        return Ok(());
+        let (parts, folder) = (parts.clone(), folder.to_owned());
+        packages.push(Package { parts, folder, kind, version, needed });
     }
     if parts.len() >= MAX_DEPTH {
         return Err(Error::InvalidDrivers("it has too many levels of folders".into()));
@@ -309,17 +354,20 @@ fn find_packages(
     Ok(())
 }
 
-/// The name of the folder decides, then the name of the driver and last its description.
-fn kind_of(parts: &[String], name: &str, inf: &Inf) -> Kind {
-    let folder =
-        parts.iter().rev().map(|part| part.to_uppercase()).find(|part| part.contains("VMD"));
-    let is_vmd = match folder {
-        Some(folder) => !folder.contains("NON"),
-        None => {
-            name.to_uppercase().starts_with("IASTORVD") || inf.text.to_uppercase().contains("VMD")
-        }
-    };
-    if is_vmd { Kind::Vmd } else { Kind::NonVmd }
+/// The name of the driver decides, and the folder only when the name is not known.
+fn kind_of(parts: &[String], name: &str) -> Kind {
+    let name = name.to_uppercase();
+    if name.starts_with("IASTORVD") {
+        return Kind::Vmd;
+    }
+    if name.starts_with("IASTORA") || name.starts_with("IAAHCI") {
+        return Kind::NonVmd;
+    }
+    let mut folders = parts.iter().rev().map(|part| part.to_uppercase());
+    match folders.find(|part| part.contains("VMD")) {
+        Some(folder) if !folder.contains("NON") => Kind::Vmd,
+        _ => Kind::NonVmd,
+    }
 }
 
 /// Sorted names. Links are never followed.
@@ -351,16 +399,14 @@ impl Listing {
     }
 }
 
-fn names_inside(folder: &Path, depth: usize) -> Result<BTreeSet<String>> {
-    let Listing { files, folders } = Listing::read(folder)?;
-    let mut names: BTreeSet<_> = files.iter().map(|name| name.to_lowercase()).collect();
-    for inner in folders.iter().filter(|_| depth < MAX_DEPTH) {
-        names.extend(names_inside(&folder.join(inner), depth + 1)?);
-    }
-    Ok(names)
-}
-
-fn add_files(folder: &Path, prefix: &str, depth: usize, items: &mut Vec<Item>) -> Result<()> {
+/// Leaves out the folders inside it that are `packages` of their own.
+fn add_files(
+    folder: &Path,
+    prefix: &str,
+    depth: usize,
+    packages: &BTreeSet<&Path>,
+    items: &mut Vec<Item>,
+) -> Result<()> {
     let Listing { files, folders } = Listing::read(folder)?;
     for name in files {
         let source = folder.join(&name);
@@ -372,8 +418,8 @@ fn add_files(folder: &Path, prefix: &str, depth: usize, items: &mut Vec<Item>) -
     if items.len() > MAX_FILES || depth > MAX_DEPTH {
         return Err(Error::InvalidDrivers("it has too many files or folders".into()));
     }
-    folders.iter().try_for_each(|name| {
-        add_files(&folder.join(name), &format!("{prefix}/{name}"), depth + 1, items)
+    folders.iter().filter(|name| !packages.contains(&*folder.join(name))).try_for_each(|name| {
+        add_files(&folder.join(name), &format!("{prefix}/{name}"), depth + 1, packages, items)
     })
 }
 
@@ -393,6 +439,7 @@ impl Inf {
             }
             _ => String::from_utf8_lossy(bytes).into_owned(),
         };
+        let text = text.trim_start_matches('\u{feff}').to_owned();
         let mut section = String::new();
         let mut values = Vec::new();
         for line in text.lines() {
@@ -402,19 +449,30 @@ impl Inf {
             } else if !line.is_empty() {
                 let (key, value) = line.split_once('=').unwrap_or((line, ""));
                 let clean = |text: &str| text.trim().trim_matches('"').to_owned();
-                values.push((section.clone(), clean(key).to_lowercase(), clean(value)));
+                // A value with several fields keeps its quotes, which can contain commas.
+                let value =
+                    if value.contains(',') { value.trim().to_owned() } else { clean(value) };
+                values.push((section.clone(), clean(key).to_lowercase(), value));
             }
         }
         Self { text, values }
     }
 
+    /// Also reads the version of the section that is only for 64 bits.
     fn section<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
-        // A suffix like `.amd64` limits a section to one architecture.
         let is_named = move |section: &str| {
-            section.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            section.strip_prefix(name).is_some_and(|rest| ["", ".amd64"].contains(&rest))
         };
         let values = self.values.iter().filter(move |(section, ..)| is_named(section));
         values.map(|(_, key, value)| (key.as_str(), value.as_str()))
+    }
+
+    /// Replaces the names between `%` with their text.
+    fn resolve(&self, value: &str) -> String {
+        let strings = self.section("strings");
+        strings.fold(value.to_lowercase(), |value, (name, text)| {
+            value.replace(&format!("%{name}%"), &text.to_lowercase())
+        })
     }
 
     fn is_storage_driver(&self) -> bool {
@@ -424,30 +482,53 @@ impl Inf {
             && self.text.to_lowercase().contains("ntamd64")
     }
 
-    /// Returns its version when every file that it needs is there.
-    fn check(&self, name: &str, files: &BTreeSet<String>) -> Result<String> {
-        let invalid = |detail: String| Error::InvalidDrivers(detail);
-        let catalogs = self
-            .section("version")
-            .filter(|(key, _)| key.starts_with("catalogfile"))
-            .map(|(_, v)| v);
-        let needed: BTreeSet<_> = catalogs
-            .map(str::to_lowercase)
-            .chain(self.section("sourcedisksfiles").map(|(key, _)| key.to_owned()))
+    fn needed_files(&self, name: &str) -> Result<BTreeSet<String>> {
+        const CATALOG_KEYS: [&str; 3] = ["catalogfile", "catalogfile.nt", "catalogfile.ntamd64"];
+        let catalogs = self.section("version").filter(|(key, _)| CATALOG_KEYS.contains(key));
+        let disks: BTreeMap<_, _> = self
+            .section("sourcedisksnames")
+            .map(|(disk, value)| (disk, fields(value).into_iter().nth(3).unwrap_or_default()))
             .collect();
+        let sources = self.section("sourcedisksfiles").map(|(file, value)| {
+            let mut fields = fields(value).into_iter();
+            let disk = fields.next().unwrap_or_default().to_lowercase();
+            let disk = disks.get(disk.as_str()).map(String::as_str).unwrap_or_default();
+            let subfolder = fields.next().unwrap_or_default();
+            let path = self.resolve(&format!("{disk}/{subfolder}/{file}"));
+            let parts = path.split(['/', '\\']).map(str::trim);
+            parts.filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("/")
+        });
+        let files: BTreeSet<_> =
+            catalogs.map(|(_, catalog)| self.resolve(catalog)).chain(sources).collect();
         for extension in [".cat", ".sys"] {
-            if !needed.iter().any(|file| file.ends_with(extension)) {
-                return Err(invalid(format!("{name} does not mention a {extension} file")));
+            if !files.iter().any(|file| file.ends_with(extension)) {
+                let detail = format!("{name} does not mention a {extension} file");
+                return Err(Error::InvalidDrivers(detail));
             }
         }
-        if let Some(missing) = needed.iter().find(|file| !files.contains(*file)) {
-            return Err(invalid(format!("{name} needs {missing}, which is missing")));
-        }
+        Ok(files)
+    }
+
+    fn version(&self, name: &str) -> Result<String> {
         let version = self.section("version").find(|(key, _)| *key == "driverver");
         let version = version.and_then(|(_, value)| value.split_once(','));
         let version = version.map(|(_, version)| version.trim().to_owned());
         version
             .filter(|version| is_valid_version(version))
-            .ok_or_else(|| invalid(format!("{name} does not say its version")))
+            .ok_or_else(|| Error::InvalidDrivers(format!("{name} does not say its version")))
     }
+}
+
+/// Splits a value by its commas, except the ones between quotes.
+fn fields(value: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut is_quoted = false;
+    for character in value.chars() {
+        match character {
+            '"' => is_quoted = !is_quoted,
+            ',' if !is_quoted => fields.push(String::new()),
+            _ => fields.last_mut().expect("there is always one").push(character),
+        }
+    }
+    fields.into_iter().map(|field| field.trim().to_owned()).collect()
 }

@@ -175,6 +175,10 @@ pub enum Error {
     )]
     OlderSetup { version: String, imported: String },
     #[error(
+        "The USB drive has Intel RST {installed}, which is newer than the {imported} imported on this PC, so it was not replaced. Import the SetupRST.exe of {installed} or a newer one."
+    )]
+    NewerOnUsb { installed: String, imported: String },
+    #[error(
         "The Intel RST drivers for {0} are no longer saved on this PC. Import its SetupRST.exe again."
     )]
     ImportNotCached(String),

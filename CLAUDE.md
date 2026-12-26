@@ -38,8 +38,8 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 - Intel answers 403 to this app, so the user downloads `SetupRST.exe`. No unofficial copies are used.
 - `SetupRST.exe -extractdrivers` is the only program that this app runs, because no way to extract it without running it is known. It needs a valid signature of Intel Corporation and the confirmation of the user. A copy alone in a new folder is checked and stays open without write sharing until it ends, so it cannot be replaced in between. The app itself never needs administrator.
 - A revoked certificate is rejected. When the revocation cannot be checked, for example without internet, the signature is accepted as Windows does.
-- An import only needs the PC. Every storage `.inf` for 64 bits has to have its `.cat` and all its `SourceDisksFiles`; one incomplete driver rejects the whole import. Drivers for other devices are left out.
-- Every RST branch is a program (`usb-toolkit.rst.<major>`) in `Drivers/Intel RST/<major>`, the only path with two levels. Its status is `Imported`, never `UpToDate`, because the app cannot know what Intel published.
+- An import only needs the PC. Every storage `.inf` for 64 bits has to have its `.cat` and all its `SourceDisksFiles`; one incomplete driver rejects the whole import. Drivers for other devices are left out. A setup that ends with an error code is rejected too, because what it wrote can look complete.
+- Every RST branch is a program (`usb-toolkit.rst.<major>`) in `Drivers/Intel RST/<major>`, the only path with two levels. Its status is `Imported`, never `UpToDate`, because the app cannot know what Intel published. An import never replaces a newer version on the USB, even a damaged one, and the last import of each branch is never pruned from the cache, because it cannot be downloaded again.
 - Chocolatey scripts are only read as text, never run.
 
 ## Conventions

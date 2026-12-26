@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, PoisonError, atomic::AtomicBool},
 };
 
 use serde::{Deserialize, Serialize};
@@ -186,11 +186,20 @@ pub struct Engine {
     cache: Cache,
     mirrors: Vec<Mirror>,
     feeds: Feeds,
+    /// The last import of every Intel RST branch.
+    imported: Mutex<BTreeMap<String, Sha256>>,
 }
 
 impl Engine {
     pub fn new(http: HttpClient, manifests: Url, cache: Cache) -> Self {
-        Self { http, manifests, cache, mirrors: mirrors::known(), feeds: Feeds::default() }
+        Self {
+            http,
+            manifests,
+            cache,
+            mirrors: mirrors::known(),
+            feeds: Feeds::default(),
+            imported: Mutex::default(),
+        }
     }
 
     #[doc(hidden)]
@@ -347,6 +356,13 @@ impl Engine {
     ) -> Result<Found> {
         target.check_connected()?;
         let id = &rst::id_of(branch.major);
+        let state = target.explain(load_recovered(&target.store(), cancel))?;
+        if let Some(installed) = state.programs.get(id)
+            && version::compare(&installed.release.version, &branch.version).is_gt()
+        {
+            let installed = installed.release.version.clone();
+            return Err(Error::NewerOnUsb { installed, imported: branch.version.clone() });
+        }
         let source = self.cache.find(id, branch.sha256, cancel)?;
         let source = source.ok_or_else(|| Error::ImportNotCached(branch.version.clone()))?;
         let release = Release {
@@ -357,6 +373,18 @@ impl Engine {
             layout: Layout::Mirror,
         };
         target.explain(self.place(target, id, release, &source, false, report, cancel))
+    }
+
+    /// Keeps the imported package even when no drive uses it, because it cannot be downloaded again.
+    pub fn protect(&self, branch: &Branch) {
+        let mut imported = self.imported.lock().unwrap_or_else(PoisonError::into_inner);
+        imported.insert(rst::id_of(branch.major), branch.sha256);
+    }
+
+    fn prune(&self, id: &str, mut in_use: Vec<Sha256>) {
+        let imported = self.imported.lock().unwrap_or_else(PoisonError::into_inner);
+        in_use.extend(imported.get(id));
+        self.cache.prune(id, &in_use);
     }
 
     pub fn cache(&self) -> &Cache {
@@ -537,7 +565,7 @@ impl Engine {
         }
         let installed = pending.installed.clone();
         commit(&store, state, pending)?;
-        self.cache.prune(id, &hashes);
+        self.prune(id, hashes);
         let can_roll_back = self.can_roll_back(id, &installed);
         Ok(Found { installed, intact: true, can_roll_back })
     }
@@ -823,6 +851,12 @@ fn check_ownership(
     let foreign = || Err(Error::ForeignFile(path.to_string()));
     if !owner_allows(state, id, path) {
         return foreign();
+    }
+    if let Some((parent, _)) = path.file_name.split_once('/') {
+        let is_file = store.resolve(path).parent().is_some_and(Path::is_file);
+        if is_file {
+            return Err(Error::Obstructed(format!("{}/{parent}", path.group.folder())));
+        }
     }
     if release.is_folder() {
         let folder = store.resolve(path);

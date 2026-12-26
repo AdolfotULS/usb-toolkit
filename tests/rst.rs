@@ -146,8 +146,114 @@ fn an_older_version_does_not_replace_a_newer_one() {
 }
 
 #[test]
+fn an_import_never_replaces_a_newer_version_on_the_usb() {
+    let mut bench = Bench::new();
+    let usb = bench.usb.path().to_owned();
+    let newer = bench.import("20.4.0.1006");
+    bench.install(&usb, &newer).unwrap();
+    let damaged = usb.join("Tools/Drivers/Intel RST/20/VMD/iaStorVD.sys");
+    fs::write(&damaged, "damaged").unwrap();
+    bench.imported.clear();
+    let older = bench.import("20.2.1.1016");
+    let error = bench.install(&usb, &older).unwrap_err();
+    assert!(matches!(error, Error::NewerOnUsb { .. }), "{error}");
+    assert_eq!(fs::read_to_string(&damaged).unwrap(), "damaged");
+    bench.install(&usb, &newer).unwrap();
+}
+
+#[test]
+fn the_last_import_stays_in_the_cache_when_other_versions_are_used() {
+    let mut bench = Bench::new();
+    let usb = bench.usb.path().to_owned();
+    for version in ["20.2.0.1", "20.2.5.1"] {
+        let branch = bench.import(version);
+        bench.install(&usb, &branch).unwrap();
+    }
+    let last = bench.import("20.4.0.1006");
+    bench.engine.protect(&last);
+    bench.imported.clear();
+    for version in ["20.3.0.1", "20.3.0.2"] {
+        bench.import(version);
+    }
+    let target = Target::new(usb, "exFAT".into());
+    bench.engine.roll_back(&target, &rst::id_of(20), false, &mut |_| {}, &NEVER).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    bench.install(other.path(), &last).unwrap();
+}
+
+#[test]
+fn a_file_of_the_user_in_the_place_of_the_folder_is_kept() {
+    let mut bench = Bench::new();
+    let path = bench.usb.path().join("Tools/Drivers/Intel RST");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "mine").unwrap();
+    let branch = bench.import("20.2.1.1016");
+    let error = bench.install(bench.usb.path(), &branch).unwrap_err();
+    assert!(matches!(&error, Error::Obstructed(path) if path == "Drivers/Intel RST"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+}
+
+#[test]
+fn a_setup_that_fails_is_rejected_even_if_the_drivers_look_complete() {
+    let complete = tools(|_| {});
+    let extract = complete.extract.clone();
+    let failing = Tools {
+        extract: Arc::new(move |setup, folder, cancel| extract(setup, folder, cancel).map(|_| 112)),
+        ..complete
+    };
+    let error = Bench::new().import_with(&failing, "20.2.1.1016").unwrap_err();
+    assert!(error.to_string().contains("ended with code 112"), "{error}");
+}
+
+#[test]
+fn the_driver_decides_whether_it_is_for_vmd() {
+    let change: Change = |folder| {
+        let ahci = folder.join(AHCI).join("iaStorAC.inf");
+        let text = format!("; for non-VMD systems\n{}", inf("iaStorAC", "20.2.1.1016"));
+        fs::write(ahci, text).unwrap();
+        // A package inside the folder of another one.
+        write_driver(&folder.join(AHCI).join("Other"), "iaStorVD", "20.2.1.1016");
+    };
+    let mut bench = Bench::new();
+    let branch = bench.import_with(&tools(change), "20.2.1.1016").unwrap();
+    let found = bench.install(bench.usb.path(), &branch).unwrap();
+    let files = found.installed.release.files.into_keys().map(String::from);
+    for file in files {
+        let is_vmd = file.starts_with("VMD/");
+        assert!(file.ends_with("helper.dll") || file.contains("iaStorVD") == is_vmd, "{file}");
+    }
+}
+
+#[test]
+fn reads_what_a_description_says_about_its_files() {
+    let change: Change = |folder| {
+        let folder = folder.join(VMD);
+        let text = inf("iaStorVD", "20.2.1.1016")
+            .replace("CatalogFile=iaStorVD.cat", "CatalogFile=%CAT%\nCatalogFile.NTx86=x86.cat")
+            .replace("iaStorVD.sys = 1,,", "iaStorVD.sys = 1,x64")
+            + "[SourceDisksFiles.x86]\nold.sys = 1\n[Strings]\nCAT=\"iaStorVD.cat\"\n\
+               [SourceDisksNames]\n1 = \"Intel, disk\",,,\\bin\n";
+        let text = text.replace("helper.dll = 1", "helper.dll = 2");
+        // The name of the section is on the first line, after the mark of UTF-8.
+        let text = text.trim_start_matches("; Intel\n");
+        fs::write(folder.join("iaStorVD.inf"), format!("\u{feff}{text}")).unwrap();
+        fs::create_dir_all(folder.join("bin/x64")).unwrap();
+        fs::rename(folder.join("iaStorVD.sys"), folder.join("bin/x64/iaStorVD.sys")).unwrap();
+    };
+    let mut bench = Bench::new();
+    let branch = bench.import_with(&tools(change), "20.2.1.1016").unwrap();
+    bench.install(bench.usb.path(), &branch).unwrap();
+    assert_eq!(bench.read("20/VMD/bin/x64/iaStorVD.sys"), "iaStorVD.sys 20.2.1.1016");
+}
+
+#[test]
 fn an_incomplete_extraction_is_rejected() {
-    let changes: [Change; 7] = [
+    let changes: [Change; 9] = [
+        |folder| fs::write(folder.join(VMD).join("iaStorVD.sys"), "").unwrap(),
+        |folder| {
+            let text = inf("iaStorVD", "20.2.1.1016").replace("= 1,,", "= 1,x64");
+            fs::write(folder.join(VMD).join("iaStorVD.inf"), text).unwrap();
+        },
         |folder| fs::remove_dir_all(folder).unwrap(),
         |folder| fs::remove_file(folder.join(VMD).join("iaStorVD.sys")).unwrap(),
         |folder| fs::remove_file(folder.join(AHCI).join("iaStorAC.cat")).unwrap(),

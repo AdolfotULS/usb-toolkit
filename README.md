@@ -54,7 +54,7 @@ En **Add from GitHub** escribe `owner/repo` o pega la dirección del repositorio
 Sirven para **Cargar controlador** cuando el instalador de Windows no muestra el disco. Intel rechaza las descargas de esta app, así que el archivo lo descargas tú:
 
 1. En **Drivers**, pulsa **Open Intel download page** y descarga `SetupRST.exe`.
-2. Pulsa **Import SetupRST.exe…** y elige uno o varios. La app solo acepta archivos con una firma válida de Intel y lee la versión del propio archivo.
+2. Pulsa **Import SetupRST.exe…** y elige uno o varios. La app solo acepta archivos con una firma válida de Intel y lee la versión del propio archivo. Comprueba que todos sean de Intel RST: otro programa de Intel podría instalarse solo.
 3. Pulsa **Extract drivers**. La app ejecuta el instalador de Intel solo para extraer los drivers en una carpeta temporal del PC, y Windows pedirá permisos de administrador. No se instala nada.
 4. Marca las ramas que quieras y pulsa **Apply selection**.
 
@@ -77,6 +77,7 @@ La app no puede saber si Intel publicó otra versión. Por eso estos drivers apa
 | Not installed | No está en el USB |
 | Up to date | Coincide con la última versión del índice |
 | Last imported | Es la última versión de Intel RST que importaste; puede haber otra más nueva |
+| Newer | El USB tiene un Intel RST más nuevo que el que importaste en este PC, y se conserva |
 | Outdated | Hay una versión más nueva |
 | Unknown | El archivo está intacto, pero no se sabe cuál es la última versión; actualiza el índice o comprueba que el original esté disponible |
 | Modified | El archivo falta, no se puede leer o cambió desde que se copió |
