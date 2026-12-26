@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
@@ -84,6 +84,13 @@ pub enum Activity {
     Running(Progress),
 }
 
+/// The programs a removed USB drive left unfinished. Restoring a version is not recorded:
+/// it may be completed on reconnection, and resuming it as an install would undo it.
+struct Interrupted {
+    drive: Drive,
+    programs: HashSet<String>,
+}
+
 pub struct Session {
     engine: Arc<Engine>,
     index: Arc<IndexStore>,
@@ -100,6 +107,7 @@ pub struct Session {
     found: Option<BTreeMap<String, Found>>,
     activities: HashMap<String, Activity>,
     errors: HashMap<String, String>,
+    interrupted: Option<Interrupted>,
     index_error: Option<String>,
     usb_error: Option<Error>,
     drives_error: Option<String>,
@@ -141,6 +149,7 @@ impl Session {
             found: None,
             activities: HashMap::new(),
             errors: HashMap::new(),
+            interrupted: None,
             index_error: None,
             usb_error: None,
             drives_error: None,
@@ -211,6 +220,9 @@ impl Session {
     }
 
     fn use_drive(&mut self, drive: Drive) {
+        if self.interrupted.as_ref().is_some_and(|job| job.drive.is_same_volume(&drive)) {
+            self.notice = None;
+        }
         self.drive = Some(drive);
         self.is_auto_select_paused = false;
         self.errors.clear();
@@ -305,7 +317,23 @@ impl Session {
         self.programs_with(|row| row.status == Some(Status::Outdated))
     }
 
-    fn programs_with(&self, condition: fn(&Row) -> bool) -> Vec<(String, Group)> {
+    /// What an interrupted “Apply selection” or “Update all” left to do on the current drive.
+    pub fn programs_to_resume(&self) -> Vec<(String, Group)> {
+        let Some(job) = &self.interrupted else { return Vec::new() };
+        if !self.drive.as_ref().is_some_and(|drive| drive.is_same_volume(&job.drive)) {
+            return Vec::new();
+        }
+        self.programs_with(|row| {
+            job.programs.contains(&row.id)
+                && match row.status {
+                    Some(Status::NotInstalled | Status::Modified) => row.selected || !row.is_listed,
+                    Some(Status::Outdated) => true,
+                    Some(Status::UpToDate) | None => false,
+                }
+        })
+    }
+
+    fn programs_with(&self, condition: impl Fn(&Row) -> bool) -> Vec<(String, Group)> {
         if self.catalog.is_none() {
             return Vec::new();
         }
@@ -326,10 +354,16 @@ impl Session {
         self.install(self.programs_to_update());
     }
 
+    pub fn resume(&mut self) {
+        self.install(self.programs_to_resume());
+    }
+
     fn install(&mut self, programs: Vec<(String, Group)>) {
         if self.is_busy || self.found.is_none() {
             return;
         }
+        self.interrupted =
+            self.drive.clone().map(|drive| Interrupted { drive, programs: HashSet::new() });
         let mut requests = Vec::new();
         for (id, group) in programs {
             self.errors.remove(&id);
@@ -356,6 +390,7 @@ impl Session {
         if self.is_busy || self.found.is_none() {
             return;
         }
+        self.interrupted = None;
         self.errors.remove(id);
         self.activities.insert(id.to_owned(), Activity::Waiting);
         let id = id.to_owned();
@@ -479,8 +514,13 @@ impl Session {
                 self.activities.remove(&id);
                 match result {
                     Ok(found) => _ = self.found.get_or_insert_default().insert(id, found),
-                    Err(Error::Cancelled) => {}
-                    Err(error) => _ = self.errors.insert(id, error.to_string()),
+                    Err(Error::Cancelled) => self.interrupted = None,
+                    Err(error) => {
+                        if let (Error::UsbRemoved, Some(job)) = (&error, &mut self.interrupted) {
+                            job.programs.insert(id.clone());
+                        }
+                        self.errors.insert(id, error.to_string());
+                    }
                 }
             }
             Event::SelectionNotSaved(error) => {
@@ -526,7 +566,7 @@ impl Session {
         let was_interrupted = self.errors.values().any(|error| *error == removed);
         self.notice = Some(if was_interrupted {
             format!(
-                "The USB drive {} was removed before the operation finished. Reconnect it and try again.",
+                "The USB drive {} was removed before the operation finished. Reconnect it to continue.",
                 drive.name()
             )
         } else {

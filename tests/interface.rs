@@ -246,6 +246,63 @@ fn explains_a_usb_removed_during_a_job_even_if_another_takes_its_place() {
 }
 
 #[test]
+fn resumes_only_what_the_removed_usb_left_unfinished() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    session.apply();
+    let original = std::mem::take(&mut *bench.drives.lock().unwrap());
+    wait(&mut session, |session| !session.is_busy() && session.drive().is_none());
+    assert!(session.programs_to_resume().is_empty(), "there is no drive to resume on");
+    session.add_program(EXTRA, EXTRA);
+
+    let other = tempfile::tempdir().unwrap();
+    *bench.drives.lock().unwrap() = vec![drive(other.path(), 2)];
+    wait(&mut session, |session| !session.is_busy() && session.drive().is_some());
+    assert!(session.programs_to_resume().is_empty(), "another USB is never resumed");
+
+    bench.drives.lock().unwrap().clear();
+    wait(&mut session, |session| session.drive().is_none());
+    *bench.drives.lock().unwrap() = original;
+    wait(&mut session, |session| !session.is_busy() && session.drive().is_some());
+    let unfinished = session.programs_to_resume();
+    assert!(!unfinished.is_empty());
+    assert!(!unfinished.iter().any(|(id, _)| id == EXTRA));
+    assert!(session.notices().next().is_none(), "the removal notice is out of date");
+
+    session.resume();
+    finish(&mut session);
+    assert!(session.programs_to_resume().is_empty());
+    assert_eq!(session.programs_to_apply(), [(EXTRA.to_owned(), Group::Custom)]);
+}
+
+#[test]
+fn neither_a_cancelled_job_nor_a_restore_is_resumed() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    let reconnect = |session: &mut Session| {
+        let original = std::mem::take(&mut *bench.drives.lock().unwrap());
+        wait(session, |session| !session.is_busy() && session.drive().is_none());
+        *bench.drives.lock().unwrap() = original;
+        wait(session, |session| !session.is_busy() && session.drive().is_some());
+    };
+    session.apply();
+    session.cancel();
+    reconnect(&mut session);
+    assert!(session.programs_to_resume().is_empty());
+
+    session.apply();
+    finish(&mut session);
+    bench.publish("2.0");
+    session.refresh_index();
+    wait(&mut session, |session| !session.is_refreshing());
+    session.update_all();
+    finish(&mut session);
+    session.roll_back(CPU_Z);
+    reconnect(&mut session);
+    assert!(session.programs_to_resume().is_empty());
+}
+
+#[test]
 fn a_failed_drive_query_is_reported_only_while_it_lasts() {
     let bench = Bench::new();
     let mut session = bench.open_ready();
@@ -311,6 +368,24 @@ fn wait_for_label(window: &mut Harness<App>, label: &str) {
         thread::sleep(Duration::from_millis(5));
         window.step();
     }
+}
+
+#[test]
+fn the_window_offers_to_resume() {
+    let bench = Bench::new();
+    let mut session = bench.open_ready();
+    session.apply();
+    let original = std::mem::take(&mut *bench.drives.lock().unwrap());
+    wait(&mut session, |session| !session.is_busy() && session.drive().is_none());
+    *bench.drives.lock().unwrap() = original;
+    wait(&mut session, |session| !session.is_busy() && session.drive().is_some());
+    let resume = format!("Resume ({})", session.programs_to_resume().len());
+    let mut window = window(session);
+    window.step();
+    window.get_by_label(&resume).click();
+    window.step();
+    wait_for_label(&mut window, "Apply selection (0)");
+    assert!(window.query_by_label(&resume).is_none());
 }
 
 #[test]

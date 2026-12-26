@@ -31,7 +31,7 @@ Desmarcar un programa no lo borra del USB.
 | `<USB>\Tools\.toolkit\state.json` | Versión, ruta y SHA256 de cada programa |
 | `%LOCALAPPDATA%\usb-toolkit` | Índice, selección y caché con las versiones anteriores |
 
-La app no toca nada fuera de `Tools\` ni archivos que no figuren en su registro. Si retiras el USB durante una copia, queda completa la versión anterior o la nueva, y la operación se termina o se descarta al volver a conectarlo.
+La app no toca nada fuera de `Tools\` ni archivos que no figuren en su registro. Si retiras el USB durante una copia, queda completa la versión anterior o la nueva, y la operación se termina o se descarta al volver a conectarlo. Si quedaron programas sin copiar o actualizar, al reconectar el mismo USB aparece **Resume** para continuar solo con ellos; la app no sigue por su cuenta y lo olvida si la cierras.
 
 La caché conserva hasta tres versiones por programa. Se puede borrar con la app cerrada, pero entonces no se podrá volver a las versiones anteriores.
 

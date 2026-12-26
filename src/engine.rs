@@ -203,7 +203,7 @@ impl Engine {
         let id = &request.id;
         target.check_connected()?;
         let store = target.store();
-        let state = load_recovered(&store, cancel)?;
+        let state = target.explain(load_recovered(&store, cancel))?;
         report(Progress { phase: Phase::ReadingManifest, done: 0, total: None });
         let installer = fetch_installer(&self.http, &self.manifests, id, &request.version)?;
         files::check_cancelled(cancel)?;
