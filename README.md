@@ -1,145 +1,147 @@
 # usb-toolkit
 
-Aplicación de escritorio para Windows que llena y actualiza pendrives de mantenimiento. Eliges un USB, marcas programas y la app los descarga del fabricante, verifica su SHA256 y los copia sin ejecutarlos. La única excepción es el instalador de Intel RST, que se ejecuta para extraer sus drivers si lo confirmas.
+A Windows desktop app that fills and updates maintenance USB drives. You choose a USB drive, tick programs, and the app downloads them from the vendor, checks their SHA256 and copies them without running them. The only exception is the Intel RST setup, which runs to extract its drivers if you confirm it.
 
-No necesita servidor, cuenta ni permisos de administrador. Consulta por sí misma el índice público de winget para saber cuál es la última versión de cada programa. La interfaz está en inglés.
+It needs no server, account or administrator rights. It reads the public winget index itself to learn the latest version of each program. The interface is in English.
 
-## Uso
+## Usage
 
-1. Conecta el USB y elígelo arriba. Solo aparecen unidades conectadas por USB, incluidos los SSD externos; el disco del sistema nunca se ofrece.
-2. Marca los programas que quieras. Con **Add program** puedes buscar cualquier otro del índice; la selección queda guardada en el PC.
-3. Pulsa **Apply selection** para copiar los que faltan y reparar los modificados.
-4. Pulsa **Update all** para actualizar los programas desactualizados del USB.
+1. Plug in the USB drive and choose it at the top. Only drives connected by USB are listed, external SSDs included; the system disk is never offered.
+2. Tick the programs you want. With **Add program** you can search for any other one in the index; the selection is saved on the PC.
+3. Press **Apply selection** to copy the missing ones and repair the modified ones.
+4. Press **Update all** to update the outdated programs on the USB drive.
 
-### Versiones portables
+### Portable versions
 
-Los programas con versión portable tienen casillas propias, que empiezan desmarcadas. Puedes combinarlas entre sí y con el instalador:
+Programs with a portable version have their own checkboxes, which start unticked. You can combine them with each other and with the installer:
 
-- **(portable, ZIP)**: el archivo comprimido tal como lo publica el fabricante. Hay que extraerlo en el PC.
-- **(portable, folder)**: ya extraído en su carpeta, por ejemplo `Tools\Diagnostics\CPU-Z portable`. Se ejecuta directamente desde el USB.
+- **(portable, ZIP)**: the archive as the vendor publishes it. It has to be extracted on the PC.
+- **(portable, folder)**: already extracted into its own folder, for example `Tools\Diagnostics\CPU-Z portable`. It runs directly from the USB drive.
 
-| Programa | Portable |
+| Program | Portable |
 | --- | --- |
-| CPU-Z, HWiNFO, SumatraPDF, VLC | ZIP o carpeta |
-| Display Driver Uninstaller | EXE que se extrae a una carpeta |
-| GPU-Z, NVCleanstall | El archivo normal ya se puede ejecutar sin instalar |
+| CPU-Z, HWiNFO, SumatraPDF, VLC | ZIP or folder |
+| Display Driver Uninstaller | EXE that is extracted into a folder |
+| GPU-Z, NVCleanstall | The regular file already runs without installing |
 
-Al actualizar una carpeta, la app solo cambia los archivos que copió ella. Los que añadas tú y la configuración del programa (`.ini`) se conservan. Restaurar la versión anterior de una carpeta necesita su ZIP en la caché del PC: si la copiaste desde otro PC, no se podrá restaurar. VLC tiene casi 600 archivos, así que su carpeta tarda más en copiarse que el ZIP.
+When it updates a folder, the app only changes the files that it copied. Files that you add and the program's settings (`.ini`) are kept. Restoring the previous version of a folder needs its ZIP in the PC cache: if you copied it from another PC, it cannot be restored. VLC has almost 600 files, so its folder takes longer to copy than the ZIP.
 
-### Archivos y carpetas propias
+### Your own files and folders
 
-Con **File…** o **Folder…** agregas un archivo o una carpeta de tu PC. Se copia en `Tools\Custom\<nombre>` y **Update all** la mantiene al día:
+With **File…** or **Folder…** you add a file or a folder from your PC. It is copied to `Tools\Custom\<name>` and **Update all** keeps it up to date:
 
-- Los cambios se detectan por contenido y solo se copian los archivos que cambiaron. Si editas el original con la app abierta, pulsa **Check again**.
-- Si borras un archivo del original, se borra también del USB, salvo que lo hayas modificado allí. Los archivos que añadas a la carpeta del USB se conservan.
-- Si cambias la copia del USB, aparece **Modified** y la app pregunta antes de reemplazarla.
-- Los `.ini` se actualizan como cualquier otro archivo.
-- Si el original no está disponible, la copia del USB se conserva.
-- No se admiten enlaces ni un original que esté en el mismo USB. Las carpetas vacías no se copian.
+- Changes are detected by content and only the changed files are copied. If you edit the original while the app is open, press **Check again**.
+- If you delete a file from the original, it is deleted from the USB drive too, unless you modified it there. Files that you add to the folder on the USB drive are kept.
+- If you change the copy on the USB drive, it shows as **Modified** and the app asks before replacing it.
+- `.ini` files are updated like any other file.
+- If the original is not available, the copy on the USB drive is kept.
+- Links are not supported, nor is an original on the same USB drive. Empty folders are not copied.
 
-La ruta del original se guarda solo en el PC. La versión que se muestra es la fecha del archivo más reciente. Cada versión guardada ocupa en la caché del PC lo mismo que la carpeta. Si dos PC tienen una herramienta con el mismo nombre, para la app es la misma: cada uno copia su contenido.
+The path of the original is saved only on the PC. The version shown is the date of the most recent file. Each saved version takes as much space in the PC cache as the folder. If two PCs have a tool with the same name, it is the same tool for the app: each one copies its own content.
 
-### Herramientas de GitHub
+### GitHub tools
 
-En **Add from GitHub** escribe `owner/repo` o pega la dirección del repositorio. La app copia su última versión estable en `Tools\Custom`:
+In **Add from GitHub** type `owner/repo` or paste the repository address. The app copies its latest stable release to `Tools\Custom`:
 
-- Solo admite repositorios públicos que publiquen Releases.
-- Si la versión trae varios archivos, elige uno en su fila. La app recuerda la elección aunque el nombre incluya la versión. Si ningún archivo nuevo coincide con ella, te pide elegir otra vez en lugar de adivinar.
-- Un ZIP se puede copiar tal cual o marcar **Extract** para extraerlo en su propia carpeta. Los `.ini` de esa carpeta se conservan al actualizar.
-- Si GitHub no publica el SHA256 del archivo, no se instala.
-- GitHub admite 60 consultas por hora sin cuenta. Al alcanzar el límite, la app usa el último dato e indica desde qué hora puedes reintentar.
+- Only public repositories that publish Releases are supported.
+- If the release has several files, choose one in its row. The app remembers the choice even if the name includes the version. If no new file matches it, it asks you to choose again instead of guessing.
+- A ZIP can be copied as it is, or you can tick **Extract** to extract it into its own folder. The `.ini` files in that folder are kept on update.
+- If GitHub does not publish the SHA256 of the file, it is not installed.
+- GitHub allows 60 queries per hour without an account. When the limit is reached, the app uses the last known data and shows from what time you can retry.
 
-### Drivers Intel RST
+### Intel RST drivers
 
-Sirven para **Cargar controlador** cuando el instalador de Windows no muestra el disco. Intel rechaza las descargas de esta app, así que el archivo lo descargas tú:
+They are for **Load driver** when the Windows installer does not show the disk. Intel rejects downloads from this app, so you download the file yourself:
 
-1. En **Drivers**, pulsa **Open Intel download page** y descarga `SetupRST.exe`.
-2. Pulsa **Import SetupRST.exe…** y elige uno o varios. La app solo acepta instaladores de Intel RST con una firma válida de Intel, y la versión de cada rama es la de los drivers extraídos.
-3. Pulsa **Extract drivers**. La app ejecuta el instalador de Intel solo para extraer los drivers en una carpeta temporal del PC, y Windows pedirá permisos de administrador. No se instala nada.
-4. Marca las ramas que quieras y pulsa **Apply selection**.
+1. In **Drivers**, press **Open Intel download page** and download `SetupRST.exe`.
+2. Press **Import SetupRST.exe…** and choose one or several. The app only accepts Intel RST setups with a valid Intel signature, and the version of each branch is that of the extracted drivers.
+3. Press **Extract drivers**. The app runs Intel's setup only to extract the drivers into a temporary folder on the PC, and Windows asks for administrator rights. Nothing is installed.
+4. Tick the branches you want and press **Apply selection**.
 
-Cada rama (17, 18, 19, 20, 21…) es un programa independiente, con su propia vuelta atrás. Importar la 20.4 reemplaza a la 20.2 y no toca la 19.5. Lo importado queda en la caché del PC, así que sirve para otros pendrives y no necesita un USB conectado.
+Each branch (17, 18, 19, 20, 21…) is a separate program with its own rollback. Importing 20.4 replaces 20.2 and does not touch 19.5. What you import stays in the PC cache, so it works for other USB drives and needs no USB drive connected.
 
-| Rama | Equipos |
+| Branch | Computers |
 | --- | --- |
-| 17.x | Chipsets de las series 100, 200 y 300 |
-| 18.x | 11.ª generación y algunos equipos de 10.ª |
-| 19.x | 11.ª a 13.ª generación (19.2, solo hasta la 12.ª) |
-| 20.x | 12.ª a 15.ª generación |
-| 21.x | Core Ultra Serie 3, sin confirmar por Intel |
+| 17.x | 100, 200 and 300 series chipsets |
+| 18.x | 11th generation and some 10th generation computers |
+| 19.x | 11th to 13th generation (19.2, only up to 12th) |
+| 20.x | 12th to 15th generation |
+| 21.x | Core Ultra Series 3, not confirmed by Intel |
 
-En el instalador de Windows elige la carpeta de la rama en `Tools\Drivers\Intel RST` y dentro de ella `VMD` si el equipo tiene VMD activo en la BIOS, o `Non-VMD` si no.
+In the Windows installer choose the branch folder in `Tools\Drivers\Intel RST` and, inside it, `VMD` if the computer has VMD enabled in the BIOS, or `Non-VMD` if not.
 
-La app no puede saber si Intel publicó otra versión. Por eso estos drivers aparecen como **Last imported** y nunca como **Up to date**.
+The app cannot know whether Intel published another version. That is why these drivers show as **Last imported** and never as **Up to date**.
 
-| Estado | Significado |
+## Statuses
+
+| Status | Meaning |
 | --- | --- |
-| Not installed | No está en el USB |
-| Up to date | Coincide con la última versión del índice |
-| Last imported | Es la última versión de Intel RST que importaste; puede haber otra más nueva |
-| Newer | El USB tiene un Intel RST más nuevo que el que importaste en este PC, y se conserva |
-| Outdated | Hay una versión más nueva |
-| Unknown | El archivo está intacto, pero no se sabe cuál es la última versión; actualiza el índice o comprueba que el original esté disponible |
-| Modified | El archivo falta, no se puede leer o cambió desde que se copió |
-| Error | La última operación falló; debajo se explica por qué y qué hacer |
+| Not installed | It is not on the USB drive |
+| Up to date | It matches the latest version in the index |
+| Last imported | It is the latest Intel RST version that you imported; there may be a newer one |
+| Newer | The USB drive has a newer Intel RST than the one you imported on this PC, and it is kept |
+| Outdated | There is a newer version |
+| Unknown | The file is intact, but the latest version is not known; refresh the index or check that the original is available |
+| Modified | The file is missing, cannot be read or changed since it was copied |
+| Error | The last operation failed; below it you find why and what to do |
 
-**Restore** restaura la versión anterior si está guardada en ese PC. **Apply selection** no la vuelve a actualizar, pero **Update all** sí.
+**Restore** brings back the previous version if it is saved on that PC. **Apply selection** does not update it again, but **Update all** does.
 
-Desmarcar un programa no lo borra del USB.
+Unticking a program does not delete it from the USB drive.
 
-## Qué guarda y dónde
+## What it stores and where
 
-| Lugar | Contenido |
+| Place | Content |
 | --- | --- |
-| `<USB>\Tools\Diagnostics`, `Drivers`, `Essentials`, `Custom` | Los archivos tal como los entrega el fabricante |
-| `<USB>\Tools\.toolkit\state.json` | Versión, ruta y SHA256 de cada programa |
-| `%LOCALAPPDATA%\usb-toolkit` | Índice, selección, rutas de las herramientas propias y caché con las versiones anteriores |
+| `<USB>\Tools\Diagnostics`, `Drivers`, `Essentials`, `Custom` | The files as the vendor delivers them |
+| `<USB>\Tools\.toolkit\state.json` | Version, path and SHA256 of each program |
+| `%LOCALAPPDATA%\usb-toolkit` | Index, selection, paths of your own tools and a cache with the previous versions |
 
-La app no toca nada fuera de `Tools\` ni archivos que no figuren en su registro. Si retiras el USB durante una copia, queda completa la versión anterior o la nueva, y la operación se termina o se descarta al volver a conectarlo. Si quedaron programas sin copiar o actualizar, al reconectar el mismo USB aparece **Resume** para continuar solo con ellos; la app no sigue por su cuenta y lo olvida si la cierras.
+The app touches nothing outside `Tools\` and no file that is not in its records. If you remove the USB drive during a copy, either the previous version or the new one stays complete, and the operation is finished or discarded when you plug it in again. If some programs were not copied or updated, reconnecting the same USB drive shows **Resume** to continue with only those; the app does not continue by itself and forgets them if you close it.
 
-La caché conserva hasta tres versiones por programa. Se puede borrar con la app cerrada, pero entonces no se podrá volver a las versiones anteriores.
+The cache keeps up to three versions per program. You can delete it with the app closed, but then you cannot go back to previous versions.
 
-## De dónde salen los datos
+## Where the data comes from
 
-La versión y el SHA256 vienen de un catálogo público y no del servidor que entrega el archivo, salvo en las herramientas de GitHub:
+The version and the SHA256 come from a public catalog and not from the server that delivers the file, except for GitHub tools:
 
-| Programas | Catálogo |
+| Programs | Catalog |
 | --- | --- |
-| La mayoría, y las portables de SumatraPDF y VLC | winget |
-| Portables de CPU-Z, HWiNFO y Display Driver Uninstaller | Scoop (Extras) |
+| Most of them, and the portable SumatraPDF and VLC | winget |
+| Portable CPU-Z, HWiNFO and Display Driver Uninstaller | Scoop (Extras) |
 | AMD Adrenalin | Chocolatey |
-| Las que agregas desde GitHub | GitHub Releases |
-| Intel RST | Ninguno: se comprueba la firma de Intel en el archivo que descargas |
+| Those you add from GitHub | GitHub Releases |
+| Intel RST | None: the Intel signature is checked on the file that you download |
 
-En las herramientas de GitHub, el archivo y su SHA256 vienen del mismo sitio. La verificación detecta una descarga dañada, pero no un archivo publicado por alguien que tomó control de la cuenta. Agrega solo repositorios en los que confíes.
+For GitHub tools, the file and its SHA256 come from the same place. The check detects a damaged download, but not a file published by someone who took over the account. Add only repositories that you trust.
 
-La dirección de descarga también la indica el catálogo. Suele ser la del fabricante; HWiNFO, por ejemplo, se descarga de `sac.sk`.
+The download address also comes from the catalog. It is usually the vendor's; HWiNFO, for example, is downloaded from `sac.sk`.
 
-## Límites
+## Limits
 
-- Algunos fabricantes bloquean las descargas automáticas. TechPowerUp responde con un error 404 a esta app, así que GPU-Z se obtiene del paquete de Chocolatey y NVCleanstall de SourceForge. No son fuentes oficiales: solo se acepta el archivo si su SHA256 es el que publica winget para el del fabricante. Pueden tardar en publicar una versión nueva; mientras tanto se conserva la que ya está en el USB.
-- AMD tampoco permite la descarga directa. El instalador de Adrenalin se obtiene de una copia no oficial en GitHub y solo se acepta si su SHA256 es el que publica Chocolatey. Ocupa unos 1,7 GB por versión, también en la caché del PC, y es el paquete para Windows 11.
-- CrystalDiskInfo no tiene casilla portable porque ningún catálogo consultado publica su SHA256.
-- El índice y los manifiestos los mantiene la comunidad de winget y pueden atrasarse. Si el archivo del fabricante ya cambió, el SHA256 no coincide y no se instala.
-- Se elige el instalador de 64 bits en inglés; si no existe, el neutro. Solo se usa otro idioma cuando el fabricante no ofrece ninguno de los dos. Un programa ya copiado en otro idioma cambia a inglés cuando sale su próxima versión.
-- FAT32 no admite archivos de más de 4 GB. Usa exFAT o NTFS si los necesitas.
-- Durante una actualización el USB necesita espacio para la versión nueva y la antigua a la vez.
-- La licencia de cada programa es responsabilidad de quien lo usa. HWiNFO exige una licencia Pro para uso comercial.
-- Ventoy es opcional: la app funciona con cualquier pendrive y nunca lo instala ni formatea.
+- Some vendors block automated downloads. TechPowerUp answers this app with a 404 error, so GPU-Z is taken from the Chocolatey package and NVCleanstall from SourceForge. These are not official sources: the file is only accepted if its SHA256 is the one that winget publishes for the vendor's file. They can be late with a new version; meanwhile the one already on the USB drive is kept.
+- AMD does not allow direct downloads either. The Adrenalin installer is taken from an unofficial copy on GitHub and is only accepted if its SHA256 is the one that Chocolatey publishes. Each version takes about 1.7 GB, in the PC cache too, and it is the package for Windows 11.
+- CrystalDiskInfo has no portable checkbox because none of the catalogs used publishes its SHA256.
+- The winget community maintains the index and the manifests, and they can lag behind. If the vendor's file already changed, the SHA256 does not match and it is not installed.
+- The 64-bit installer in English is chosen; if there is none, the neutral one. Another language is only used when the vendor offers neither. A program already copied in another language changes to English when its next version comes out.
+- FAT32 does not support files larger than 4 GB. Use exFAT or NTFS if you need them.
+- During an update the USB drive needs room for both the new and the old version.
+- The license of each program is the responsibility of whoever uses it. HWiNFO requires a Pro license for commercial use.
+- Ventoy is optional: the app works with any USB drive and never installs it or formats the drive.
 
-## Compilación
+## Building
 
-Requiere Windows 10 u 11 de 64 bits y Rust estable con el toolchain MSVC.
+It needs 64-bit Windows 10 or 11 and stable Rust with the MSVC toolchain.
 
 ```powershell
 cargo build --release
 ```
 
-El ejecutable queda en `target\release\usb-toolkit.exe`.
+The executable is at `target\release\usb-toolkit.exe`.
 
-## Pruebas
+## Tests
 
-No hay integración continua; el pipeline se ejecuta en local antes de cada PR:
+There is no continuous integration; the pipeline runs locally before each PR:
 
 ```powershell
 cargo fmt --check
@@ -148,30 +150,30 @@ cargo test
 cargo build --release
 ```
 
-Las pruebas de red validan los catálogos de todos los programas iniciales, una release de GitHub y las fuentes alternativas, salvo la descarga completa de AMD:
+The network tests validate the catalogs of all the initial programs, a GitHub release and the alternative sources, except the full AMD download:
 
 ```powershell
 cargo test --test network -- --ignored
 ```
 
-La prueba con instaladores reales de Intel usa los `SetupRST.exe` de la carpeta que indiques, y Windows pide permiso de administrador por cada uno:
+The test with real Intel installers uses the `SetupRST.exe` files in the folder that you give, and Windows asks for administrator rights for each one:
 
 ```powershell
-$env:RST_SETUPS = 'C:\ruta\con\instaladores'
+$env:RST_SETUPS = 'C:\path\to\installers'
 cargo test --test rst extracts_the_real_setups -- --ignored
 ```
 
-La de drivers ya extraídos solo lee la carpeta indicada, con una subcarpeta por versión:
+The one for already extracted drivers only reads the given folder, with one subfolder per version:
 
 ```powershell
-$env:RST_DRIVERS = 'C:\ruta\con\drivers'
+$env:RST_DRIVERS = 'C:\path\to\drivers'
 cargo test --test rst reads_the_real_drivers -- --ignored
 ```
 
-## Próximas etapas
+## Next stages
 
-- **Etapa 3:** autoactualización de la app y actualización opcional de Ventoy.
+- **Stage 3:** app self-update and optional Ventoy update.
 
-## Licencia
+## License
 
-El código de usb-toolkit se publica bajo la [licencia MIT](LICENSE). Los programas que descarga conservan la licencia de su fabricante.
+The usb-toolkit code is published under the [MIT license](LICENSE). The programs that it downloads keep their vendor's license.
