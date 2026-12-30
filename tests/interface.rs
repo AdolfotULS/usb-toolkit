@@ -834,6 +834,12 @@ fn the_window_imports_intel_drivers_only_after_asking() {
     bench.drives.lock().unwrap().clear();
     let mut window = window(Session::start(bench.pc.path(), sources, Arc::new(|| {})));
     window.step();
+    window.get_by_label("Download 20.x").click();
+    window.step();
+    let opened = window.output().platform_output.commands.iter().any(|command| {
+        matches!(command, eframe::egui::OutputCommand::OpenUrl(url) if url.url.contains("/download/849936/"))
+    });
+    assert!(opened, "it opens the page of the branch in the browser");
     window.get_by_label("Import SetupRST.exe…").click();
     window.step();
     wait_for_label(&mut window, "Extract drivers");
@@ -860,8 +866,8 @@ fn the_window_imports_intel_drivers_only_after_asking() {
     assert_eq!(status_of(&session, &id), (Some(Status::Imported), None), "never up to date");
     assert!(session.programs_to_update().is_empty());
     assert_eq!(fs::read_to_string(usb.join("VMD/a.sys")).unwrap(), "20.2.1.1016");
-    let missing: Vec<_> = session.missing_branches().map(|(major, _)| major).collect();
-    assert_eq!(missing, [17, 18, 21]);
+    assert_eq!(session.imported_version(20), Some("20.2.1.1016"));
+    assert_eq!(session.imported_version(21), None);
     fs::remove_dir_all(bench.pc.path().join("cache")).unwrap();
     fs::remove_file(usb.join("VMD/a.sys")).unwrap();
     session.inspect();
@@ -872,7 +878,8 @@ fn the_window_imports_intel_drivers_only_after_asking() {
 }
 
 fn window(session: Session) -> Harness<'static, App> {
-    Harness::builder().with_size([960.0, 2400.0]).build_eframe(|_| App::new(session))
+    // Tall enough for every group, because a click outside the visible area does nothing.
+    Harness::builder().with_size([960.0, 4800.0]).build_eframe(|_| App::new(session))
 }
 
 fn wait_for_label(window: &mut Harness<App>, label: &str) {

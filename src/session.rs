@@ -84,6 +84,11 @@ fn pick(what: Pick) -> Vec<PathBuf> {
         Pick::File => dialog.pick_file().into_iter().collect(),
         Pick::Folder => dialog.pick_folder().into_iter().collect(),
         Pick::IntelSetups => {
+            let downloads = std::env::home_dir().map(|home| home.join("Downloads"));
+            let dialog = match downloads.filter(|folder| folder.is_dir()) {
+                Some(folder) => dialog.set_directory(folder),
+                None => dialog,
+            };
             dialog.add_filter("Intel RST setup", &["exe"]).pick_files().unwrap_or_default()
         }
     }
@@ -382,10 +387,9 @@ impl Session {
         &self.import
     }
 
-    /// The branches that would cover more PCs, and which ones.
-    pub fn missing_branches(&self) -> impl Iterator<Item = (u32, &'static str)> {
-        let is_missing = |major| self.selection.find_branch(&rst::id_of(major)).is_none();
-        rst::BRANCHES.into_iter().filter(move |(major, _)| is_missing(*major))
+    /// The last version of a branch that was imported on this PC.
+    pub fn imported_version(&self, major: u32) -> Option<&str> {
+        self.selection.find_branch(&rst::id_of(major)).map(|branch| branch.version.as_str())
     }
 
     /// Only reads the files; running them needs `import_setups`.
