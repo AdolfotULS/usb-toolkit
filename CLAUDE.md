@@ -45,7 +45,7 @@ Windows desktop app (Rust + egui) that fills and updates maintenance USB drives.
 
 ## Conventions
 
-- Code, identifiers, files, branches, commits and the UI (errors included) in English. README, issues and PRs in Spanish.
+- Code, identifiers, files, branches, commits, the UI (errors included), README, issues and PRs in English.
 - Every visible error says what happened and what the user can do.
 - Network and disk work never runs on the UI thread.
 - The index, the manifests and the JSON files on the USB are untrusted: validate names and paths, HTTPS only.
