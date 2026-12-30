@@ -1,5 +1,8 @@
 # usb-toolkit
 
+> [!WARNING]
+> **Work in progress.** There are no published releases yet, and some features have not been tested on real hardware. Keep a copy of the data on your USB drive. See the [roadmap](ROADMAP.md).
+
 A Windows desktop app that fills and updates maintenance USB drives. You choose a USB drive, tick programs, and the app downloads them from the vendor, checks their SHA256 and copies them without running them. The only exception is the Intel RST setup, which runs to extract its drivers if you confirm it.
 
 It needs no server, account or administrator rights. It reads the public winget index itself to learn the latest version of each program. The interface is in English.
@@ -170,9 +173,9 @@ $env:RST_DRIVERS = 'C:\path\to\drivers'
 cargo test --test rst reads_the_real_drivers -- --ignored
 ```
 
-## Next stages
+## Roadmap
 
-- **Stage 3:** app self-update and optional Ventoy update.
+See [ROADMAP.md](ROADMAP.md) for what is done and what is left.
 
 ## License
 
