@@ -178,6 +178,12 @@ impl SelectionFile {
             return Err(Error::DamagedSelection);
         };
         selection.custom.retain(|id, _| is_valid_package_id(id));
+        // The user added it before it was a starter program, which would list it twice.
+        for program in &PROGRAMS {
+            if let Some(added) = selection.custom.remove(program.id) {
+                selection.changed.insert(program.id.to_owned(), added.selected);
+            }
+        }
         selection.local.retain(|id, tool| tool.is_valid(id));
         selection.rst.retain(|id, branch| branch.is_valid(id));
         selection.github.retain(|id, tool| tool.repository.id() == *id);
@@ -258,6 +264,17 @@ mod tests {
         fs::write(&path, content).unwrap();
         let selection = SelectionFile::new(path).load().unwrap();
         assert!(!selection.is_selected("7zip.7zip") && selection.is_selected("Some.App"));
+    }
+
+    #[test]
+    fn an_added_program_that_becomes_a_starter_keeps_its_mark() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("selection.json");
+        let content = r#"{"custom":{"Rufus.Rufus":{"name":"Rufus","selected":true}}}"#;
+        fs::write(&path, content).unwrap();
+        let selection = SelectionFile::new(path).load().unwrap();
+        assert!(selection.is_selected("Rufus.Rufus"));
+        assert_eq!(selection.custom().count(), 0);
     }
 
     #[test]

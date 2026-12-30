@@ -331,7 +331,7 @@ fn show_group(session: &mut Session, view: &mut View, group: Group, ui: &mut Ui)
 fn show_import(session: &mut Session, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Intel RST drivers for “Load driver” in Windows Setup");
-        let page = ui.button("Open Intel download page");
+        let page = ui.button("All Intel RST downloads");
         if page.on_hover_text(rst::DOWNLOAD_PAGE).clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(rst::DOWNLOAD_PAGE));
         }
@@ -343,14 +343,19 @@ fn show_import(session: &mut Session, ui: &mut Ui) {
         }
     });
     ui.label(
-        "Intel does not let this app download them or know whether there is a newer version. Check its page from time to time.",
+        "Intel does not let this app download them or know whether there is a newer version. Each button opens the page of Intel in your browser: download SetupRST.exe there and then import it.",
     );
-    let missing: Vec<_> = session
-        .missing_branches()
-        .map(|(major, compatible)| format!("{major}.x: {compatible}"))
-        .collect();
-    if !missing.is_empty() {
-        ui.label(format!("Import these branches to cover more PCs. {}.", missing.join(". ")));
+    for known in &rst::BRANCHES {
+        ui.horizontal_wrapped(|ui| {
+            let button = ui.button(format!("Download {}.x", known.major));
+            if button.on_hover_text(known.page).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(known.page));
+            }
+            ui.label(known.compatible);
+            if let Some(version) = session.imported_version(known.major) {
+                ui.weak(format!("{version} imported"));
+            }
+        });
     }
     for error in &session.import().errors {
         show_error(error, ui);

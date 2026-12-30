@@ -39,17 +39,44 @@ const MAX_DEPTH: usize = 20;
 const STORAGE_CLASSES: [&str; 2] =
     ["4D36E97B-E325-11CE-BFC1-08002BE10318", "4D36E96A-E325-11CE-BFC1-08002BE10318"];
 
-/// The known branches and the PCs they are for, from the pages of Intel and Dell.
-pub const BRANCHES: [(u32, &str); 5] = [
-    (17, "PCs with 100, 200 and 300 series chipsets"),
-    (18, "11th generation and some 10th generation PCs"),
-    (19, "11th to 13th generation (19.2 only up to the 12th)"),
-    (20, "12th to 15th generation"),
-    (21, "Core Ultra Series 3, not confirmed by Intel"),
+pub struct KnownBranch {
+    pub major: u32,
+    /// The PCs it is for, from the pages of Intel and Dell.
+    pub compatible: &'static str,
+    /// Where Intel publishes the latest version of the branch.
+    pub page: &'static str,
+}
+
+pub const BRANCHES: [KnownBranch; 5] = [
+    KnownBranch {
+        major: 17,
+        compatible: "PCs with 100, 200 and 300 series chipsets",
+        page: "https://www.intel.com/content/www/us/en/download/19755/intel-rapid-storage-technology-driver-installation-software-with-intel-optane-memory-8th-and-9th-gen-platforms.html",
+    },
+    KnownBranch {
+        major: 18,
+        compatible: "11th generation and some 10th generation PCs",
+        page: "https://www.intel.com/content/www/us/en/download/19512/intel-rapid-storage-technology-driver-installation-software-with-intel-optane-memory-10th-and-11th-gen-platforms.html",
+    },
+    KnownBranch {
+        major: 19,
+        compatible: "11th to 13th generation (19.2 only up to the 12th)",
+        page: "https://www.intel.com/content/www/us/en/download/849933/intel-rapid-storage-technology-driver-installation-software-with-intel-optane-memory-12th-to-13th-gen-platforms.html",
+    },
+    KnownBranch {
+        major: 20,
+        compatible: "12th to 15th generation",
+        page: "https://www.intel.com/content/www/us/en/download/849936/intel-rapid-storage-technology-driver-installation-software-with-intel-optane-memory-12th-to-15th-gen-platforms.html",
+    },
+    KnownBranch {
+        major: 21,
+        compatible: "Core Ultra Series 3",
+        page: "https://www.intel.com/content/www/us/en/download/920456/intel-rapid-storage-technology-driver-installation-software-for-intel-core-ultra-series-3-platforms.html",
+    },
 ];
 
 pub fn compatible_with(major: u32) -> Option<&'static str> {
-    BRANCHES.iter().find(|(known, _)| *known == major).map(|(_, text)| *text)
+    BRANCHES.iter().find(|known| known.major == major).map(|known| known.compatible)
 }
 
 pub fn id_of(major: u32) -> String {

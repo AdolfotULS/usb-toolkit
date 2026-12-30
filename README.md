@@ -14,6 +14,18 @@ It needs no server, account or administrator rights. It reads the public winget 
 3. Press **Apply selection** to copy the missing ones and repair the modified ones.
 4. Press **Update all** to update the outdated programs on the USB drive.
 
+### Rescue and repair tools
+
+These programs, most of them also in Hiren's BootCD PE, start unticked:
+
+| Folder | Programs |
+| --- | --- |
+| Diagnostics | CrystalDiskMark, Victoria, OCCT, BlueScreenView, Autoruns, Process Monitor |
+| Drivers | DriverStore Explorer, Snappy Driver Installer Origin |
+| Essentials | Rufus, TestDisk and PhotoRec, DMDE, Recuva, DiskGenius, Dism++, AdwCleaner, Everything, WinDirStat, Notepad++, AnyDesk |
+
+They run on a working Windows: the app does not make the USB drive bootable. OCCT is only for personal use, and AnyDesk requires a license for commercial use.
+
 ### Portable versions
 
 Programs with a portable version have their own checkboxes, which start unticked. You can combine them with each other and with the installer:
@@ -56,8 +68,8 @@ In **Add from GitHub** type `owner/repo` or paste the repository address. The ap
 
 They are for **Load driver** when the Windows installer does not show the disk. Intel rejects downloads from this app, so you download the file yourself:
 
-1. In **Drivers**, press **Open Intel download page** and download `SetupRST.exe`.
-2. Press **Import SetupRST.exe…** and choose one or several. The app only accepts Intel RST setups with a valid Intel signature, and the version of each branch is that of the extracted drivers.
+1. In **Drivers**, press **Download 20.x**, or the branch of your PC in the table below. Intel's page opens in your browser: download `SetupRST.exe` there. Intel may ask you to accept its license.
+2. Press **Import SetupRST.exe…**, which opens your Downloads folder, and choose one or several. The app only accepts Intel RST setups with a valid Intel signature, and the version of each branch is that of the extracted drivers.
 3. Press **Extract drivers**. The app runs Intel's setup only to extract the drivers into a temporary folder on the PC, and Windows asks for administrator rights. Nothing is installed.
 4. Tick the branches you want and press **Apply selection**.
 
@@ -69,7 +81,9 @@ Each branch (17, 18, 19, 20, 21…) is a separate program with its own rollback.
 | 18.x | 11th generation and some 10th generation computers |
 | 19.x | 11th to 13th generation (19.2, only up to 12th) |
 | 20.x | 12th to 15th generation |
-| 21.x | Core Ultra Series 3, not confirmed by Intel |
+| 21.x | Core Ultra Series 3 |
+
+This repository does not include the drivers, because Intel's license restricts who can distribute them.
 
 In the Windows installer choose the branch folder in `Tools\Drivers\Intel RST` and, inside it, `VMD` if the computer has VMD enabled in the BIOS, or `Non-VMD` if not.
 
